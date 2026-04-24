@@ -70,9 +70,12 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5002",
     )
 
-    # CORS — driven by CORS_ORIGINS env var (comma-separated)
-    @property
-    def cors_origins(self) -> List[str]:
+    # CORS — driven by CORS_ORIGINS env var (comma-separated).
+    # NOT a pydantic field — pydantic-settings v2 tries to JSON-parse List[str]
+    # env vars, which would crash on a comma-separated string. We read the raw
+    # value via os.getenv and split it ourselves.
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         origins = [
             "http://localhost:3000",
             "http://localhost:3001",
@@ -82,13 +85,8 @@ class Settings(BaseSettings):
         custom = os.getenv("CORS_ORIGINS", "")
         if custom:
             origins.extend([o.strip() for o in custom.split(",") if o.strip()])
-        return origins
-
-    CORS_ORIGINS: List[str] = []
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.CORS_ORIGINS = self.cors_origins
+        # Set as a plain attribute (not a pydantic field) so we can assign freely.
+        object.__setattr__(self, "CORS_ORIGINS", origins)
         env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
         print(f"  Scenario Backend Configuration:")
         print(f"   Environment: {env}")
