@@ -7,7 +7,7 @@ name: Build Video Worker
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/collaboration]
     paths:
       - 'video-worker/**'
   # Allow manual trigger from GitHub Actions tab
