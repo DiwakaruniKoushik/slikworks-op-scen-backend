@@ -1,6 +1,6 @@
 # ============================================================
 # SLIKWORKS Stage 1 — RunPod Serverless Video Worker
-# Option A: Lightweight image (~3GB), model cached on network volume
+# Option B: Model baked into image (~20GB), no network volume needed
 # ============================================================
 
 # ── Layer 1: CUDA base ──
@@ -27,15 +27,23 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# ── Layer 4: Application code (changes frequently — fast rebuild) ──
+# ── Layer 4: Download model weights (changes only on model upgrade) ──
+# This layer is ~16GB but gets cached by Docker. Rebuilds only when
+# you change MODEL_ID. Code changes in Layer 5 don't re-download.
+ENV HF_HOME=/app/hf_cache
+RUN python -c "\
+from transformers import Qwen3VLForConditionalGeneration, AutoProcessor; \
+print('Downloading Qwen3-VL-8B-Instruct...'); \
+Qwen3VLForConditionalGeneration.from_pretrained('Qwen/Qwen3-VL-8B-Instruct', torch_dtype='auto'); \
+AutoProcessor.from_pretrained('Qwen/Qwen3-VL-8B-Instruct'); \
+print('Model downloaded successfully')"
+
+# ── Layer 5: Application code (changes frequently — fast rebuild) ──
 COPY handler.py .
 COPY pipeline.py .
 COPY r2_client.py .
 
 # ── Environment defaults ──
-# HF_HOME points to the RunPod network volume so model downloads persist
-# across workers and container restarts. Override via RunPod env vars if needed.
-ENV HF_HOME=/runpod-volume/huggingface
 ENV FORCE_QWENVL_VIDEO_READER=decord
 
 # ── Entry point ──
