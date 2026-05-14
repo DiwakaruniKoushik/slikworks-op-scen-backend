@@ -1,6 +1,6 @@
 # ============================================================
 # SLIKWORKS — Build & Push Video Worker to Docker Hub
-# Triggers only when files in video-worker/ change on main branch
+# Triggers only when files in video-worker/ change
 # ============================================================
 
 name: Build Video Worker
@@ -10,13 +10,21 @@ on:
     branches: [main, feature/collaboration]
     paths:
       - 'video-worker/**'
-  # Allow manual trigger from GitHub Actions tab
   workflow_dispatch:
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache
+          sudo docker image prune -af
+          df -h
+
       - name: Checkout code
         uses: actions/checkout@v4
 
