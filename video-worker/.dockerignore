@@ -1,0 +1,21 @@
+# Don't send these to Docker daemon during build
+__pycache__
+*.pyc
+*.pyo
+.env
+.env.*
+*.mp4
+*.avi
+*.mov
+*.json
+!requirements.txt
+*.ipynb
+.git
+.github
+.vscode
+.idea
+venv
+node_modules
+test_in_colab.py
+README.md
+*.md
