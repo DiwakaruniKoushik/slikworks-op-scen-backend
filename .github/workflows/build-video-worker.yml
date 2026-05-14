@@ -1,6 +1,6 @@
 # ============================================================
 # SLIKWORKS — Build & Push Video Worker to Docker Hub
-# Triggers only when files in video-worker/ change
+# Triggers on changes to video-worker/ on main or feature/collaboration
 # ============================================================
 
 name: Build Video Worker
