@@ -10,7 +10,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import settings
 from app.db import connect_to_mongo, close_mongo_connection, get_database
-from app.api.v1 import batch
+from app.api.v1 import batch, video
 
 
 # CORS origins come from settings (driven by CORS_ORIGINS env var).
@@ -82,7 +82,7 @@ app.add_middleware(                        # outer — always runs first & last
 )
 
 app.include_router(batch.router, prefix="/api/v1", tags=["batch"])
-
+app.include_router(video.router, prefix="/api/v1", tags=["video"])
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:

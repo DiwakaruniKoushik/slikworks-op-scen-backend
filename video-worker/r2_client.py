@@ -51,7 +51,7 @@ def upload_file(local_path, r2_key, content_type=None):
 
     Args:
         local_path:    Local file path
-        r2_key:        Destination key in R2 (e.g. "jobs/001/frames/chunk_00_frame0.jpg")
+        r2_key:        Destination key in R2 (e.g. "jobs/001/chunks/chunk_000.mp4")
         content_type:  Optional MIME type (auto-detected from extension if not provided)
     """
     client = _get_client()
@@ -59,6 +59,8 @@ def upload_file(local_path, r2_key, content_type=None):
     extra_args = {}
     if content_type:
         extra_args["ContentType"] = content_type
+    elif local_path.endswith(".mp4"):
+        extra_args["ContentType"] = "video/mp4"
     elif local_path.endswith(".jpg") or local_path.endswith(".jpeg"):
         extra_args["ContentType"] = "image/jpeg"
     elif local_path.endswith(".json"):
@@ -67,33 +69,43 @@ def upload_file(local_path, r2_key, content_type=None):
     client.upload_file(local_path, _bucket(), r2_key, ExtraArgs=extra_args or None)
 
 
-def upload_frames(frames_dir, job_id):
+def upload_chunks(chunks_dir, chunk_records, job_id):
     """
-    Upload all frame JPGs from a directory to R2 under jobs/{job_id}/frames/.
+    Upload chunk MP4 files to R2 under jobs/{job_id}/chunks/.
 
     Args:
-        frames_dir: Local directory containing frame JPGs
-        job_id:     Job identifier for R2 path
+        chunks_dir:    Local directory containing chunk_XXX.mp4 files
+                       (from pipeline.process_video → result["chunks_dir"])
+        chunk_records: List of chunk record dicts, each with a 'chunk' index key
+        job_id:        Job identifier for R2 path
 
     Returns:
-        dict mapping local filename → R2 key
+        dict mapping chunk_index (int) → R2 key (str)
     """
-    frame_keys = {}
-    if not os.path.isdir(frames_dir):
-        print(f"   ⚠ frames dir not found: {frames_dir}")
-        return frame_keys
+    chunk_keys = {}
+    if not os.path.isdir(chunks_dir):
+        print(f"   ⚠ chunks dir not found: {chunks_dir}")
+        return chunk_keys
 
-    files = sorted(f for f in os.listdir(frames_dir) if f.endswith(".jpg"))
-    print(f"Uploading {len(files)} frames to R2://jobs/{job_id}/frames/")
+    print(f"Uploading {len(chunk_records)} chunk videos to R2://{_bucket()}/jobs/{job_id}/chunks/")
 
-    for fname in files:
-        local_path = os.path.join(frames_dir, fname)
-        r2_key = f"jobs/{job_id}/frames/{fname}"
-        upload_file(local_path, r2_key)
-        frame_keys[fname] = r2_key
+    total_bytes = 0
+    for cr in chunk_records:
+        ci = cr["chunk"]
+        fname = f"chunk_{ci:03d}.mp4"
+        local_path = os.path.join(chunks_dir, fname)
 
-    print(f"   ✓ uploaded {len(frame_keys)} frames")
-    return frame_keys
+        if not os.path.exists(local_path):
+            print(f"   ⚠ chunk file missing on disk: {fname}")
+            continue
+
+        r2_key = f"jobs/{job_id}/chunks/{fname}"
+        upload_file(local_path, r2_key, content_type="video/mp4")
+        chunk_keys[ci] = r2_key
+        total_bytes += os.path.getsize(local_path)
+
+    print(f"   ✓ uploaded {len(chunk_keys)} chunks ({total_bytes / 1024 / 1024:.1f} MB total)")
+    return chunk_keys
 
 
 def get_presigned_url(r2_key, expires_in=3600):

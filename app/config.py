@@ -69,6 +69,18 @@ class Settings(BaseSettings):
         "COLLABORATION_BACKEND_URL",
         "http://127.0.0.1:5002",
     )
+    
+    # RunPod
+    RUNPOD_API_KEY: str
+    RUNPOD_ENDPOINT_ID: str = "r3te8715ubl2r4"
+    
+
+    # Cloudflare R2
+    R2_ENDPOINT_URL: str          # e.g. "https://<account-id>.r2.cloudflarestorage.com"
+    R2_ACCESS_KEY_ID: str
+    R2_SECRET_ACCESS_KEY: str
+    R2_BUCKET_NAME: str = "slikworks-videos"
+
 
     # CORS — driven by CORS_ORIGINS env var (comma-separated).
     # NOT a pydantic field — pydantic-settings v2 tries to JSON-parse List[str]

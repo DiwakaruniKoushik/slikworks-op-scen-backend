@@ -4,6 +4,11 @@ SLIKWORKS Stage 1 — Video → PEGASUS Scenario Extraction Pipeline
 Refactored from Koushik's Colab notebook (Cell 03).
 Pure function: takes a video path + model/processor, returns scenarios dict.
 No external I/O (no R2, no RunPod). Easy to test in Colab or locally.
+
+After processing, the per-chunk MP4 files (chunk_000.mp4, chunk_001.mp4, ...) are
+left in work_dir for the caller to upload as evidence. The pipeline does NOT
+delete them — that's the caller's responsibility (handler.py uploads to R2
+then wipes work_dir).
 """
 
 import os
@@ -396,47 +401,6 @@ def run_chunk(chunk_path, chunk_start, chunk_end, nframes, model, processor):
 
 
 # ──────────────────────────────────────────────
-# FRAME SNAPSHOT EXTRACTION
-# ──────────────────────────────────────────────
-
-def extract_frame_snapshots(video_path, chunk_records, frames_dir):
-    """
-    Extract 5 evenly-spaced frame snapshots per chunk for engineer verification.
-    Returns dict mapping chunk_id -> list of frame filenames.
-    """
-    os.makedirs(frames_dir, exist_ok=True)
-    extracted = 0
-    chunk_frames_map = {}
-
-    for cr in chunk_records:
-        ci = cr["chunk"]
-        cs, ce = cr["start"], cr["end"]
-        chunk_dur = ce - cs
-
-        frame_times = [cs + i * chunk_dur / 4 for i in range(5)]
-        chunk_fnames = []
-        for fi, ft in enumerate(frame_times):
-            fname = f"chunk_{ci:02d}_frame{fi}_{ft:.1f}s.jpg"
-            fpath = os.path.join(frames_dir, fname)
-            cmd = [
-                "ffmpeg", "-y",
-                "-ss", f"{ft:.3f}",
-                "-i", video_path,
-                "-frames:v", "1",
-                "-q:v", "2",
-                fpath
-            ]
-            ff = subprocess.run(cmd, capture_output=True, text=True)
-            if ff.returncode == 0:
-                extracted += 1
-                chunk_fnames.append(fname)
-        chunk_frames_map[ci] = chunk_fnames
-
-    print(f"   ✓ extracted {extracted} frames across {len(chunk_records)} chunks")
-    return chunk_frames_map
-
-
-# ──────────────────────────────────────────────
 # MAIN PIPELINE ENTRY POINT
 # ──────────────────────────────────────────────
 
@@ -446,21 +410,21 @@ def process_video(video_path, work_dir, model, processor):
 
     Args:
         video_path: Path to the input video (.mp4)
-        work_dir:   Directory for temp files (chunks, processed video, frames)
+        work_dir:   Directory for temp files (chunks, processed video)
         model:      Loaded Qwen3VLForConditionalGeneration
         processor:  Loaded AutoProcessor
 
     Returns:
         dict with keys:
-            - scenarios:     list of scenario dicts (PEGASUS format)
-            - frames_dir:    path to directory containing evidence frame JPGs
+            - scenarios:     list of scenario dicts (PEGASUS format), each with 'chunk' field
+            - chunks_dir:    directory containing chunk_000.mp4, chunk_001.mp4, ...
+                             (caller is responsible for uploading + cleanup)
             - chunk_records: list of per-chunk timing/diagnostic info
             - duration_s:    video duration in seconds
             - total_time_s:  total pipeline wall-clock time
     """
     pipeline_start = time.time()
     os.makedirs(work_dir, exist_ok=True)
-    frames_dir = os.path.join(work_dir, "frames")
 
     # ── 1. Pre-process video ──
     proc_video, orig_duration = preprocess_video(video_path, work_dir)
@@ -523,10 +487,7 @@ def process_video(video_path, work_dir, model, processor):
                 parsed, raw = run_chunk(chunk_path, cs, ce, chunk_nframes, model, processor)
             except Exception as e2:
                 print(f"   ⚠ chunk {ci + 1} failed again: {e2} — skipping")
-                try:
-                    os.remove(chunk_path)
-                except Exception:
-                    pass
+                # Don't delete chunk — keep what we have, caller handles cleanup
                 continue
         dt = time.time() - t0
         chunk_scn = parsed.get("scenarios", []) or []
@@ -567,11 +528,7 @@ def process_video(video_path, work_dir, model, processor):
         if len(chunk_scn) > 6:
             print(f"   ⚠ anomalous chunk: {len(chunk_scn)} scenarios (expected ≤5 for {CHUNK_SECONDS:.0f}s chunk)")
 
-        # Clean up chunk file
-        try:
-            os.remove(chunk_path)
-        except Exception:
-            pass
+        # NOTE: chunk_path is NOT deleted here — caller uploads it to R2 and cleans up
 
     # ── 5. Dedup, sort, post-process ──
     all_scenarios = dedup_scenarios(all_scenarios)
@@ -592,24 +549,17 @@ def process_video(video_path, work_dir, model, processor):
     if npc_fixes:
         print(f"   ⚠ npc validation: fixed {npc_fixes} mismatched npc_count values")
 
-    # ── 6. Extract frame snapshots ──
-    chunk_frames_map = extract_frame_snapshots(proc_video, chunk_records, frames_dir)
-
-    for s in all_scenarios:
-        s["evidence_frames"] = chunk_frames_map.get(s["chunk"], [])
-
-    # ── 7. Summary ──
+    # ── 6. Summary ──
     total_time = time.time() - pipeline_start
     print(f"\n=== TOTAL: {len(all_scenarios)} scenarios across {len(chunk_records)} chunks ===")
     print(f"=== Total pipeline time: {total_time:.1f}s ===\n")
     for s in all_scenarios:
-        n_frames = len(s.get("evidence_frames", []))
         corrections = s.get("corrections", [])
         corr_str = f"  ⚠ [{', '.join(corrections)}]" if corrections else ""
         print(f"[scn_{s['id']:02d}] {s['start_timestamp']} -> {s['end_timestamp']} "
-              f"({s['duration_sec']}s) {s['name']}  [{n_frames} frames]{corr_str}")
+              f"({s['duration_sec']}s) {s['name']}  [chunk {s['chunk']:03d}]{corr_str}")
 
-    # Clean up processed video
+    # Clean up processed video (chunks stay — caller handles them)
     try:
         os.remove(proc_video)
     except Exception:
@@ -617,7 +567,7 @@ def process_video(video_path, work_dir, model, processor):
 
     return {
         "scenarios": all_scenarios,
-        "frames_dir": frames_dir,
+        "chunks_dir": work_dir,   # chunk_000.mp4, chunk_001.mp4, ... live here
         "chunk_records": chunk_records,
         "duration_s": duration_s,
         "total_time_s": round(total_time, 2),

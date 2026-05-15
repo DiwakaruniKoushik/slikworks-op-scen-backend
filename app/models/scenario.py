@@ -44,13 +44,22 @@ class L5Environment(BaseModel):
     precipitation: Optional[str] = "dry"
 
 
+class L2RoadsideInfrastructure(BaseModel):
+    signs: List[Dict[str, Any]] = []
+    markings: List[Dict[str, Any]] = []
+    roadside_features: List[Dict[str, Any]] = []
+
+
+class L6DigitalInformation(BaseModel):
+    status: str = "not_available"
+
 class PegasusLayers(BaseModel):
     L1: Optional[L1RoadLevel] = None
+    L2: Optional[L2RoadsideInfrastructure] = None  # NEW
     L3: Optional[L3TemporaryModifications] = None
     L4: Optional[L4MovingObjects] = None
     L5: Optional[L5Environment] = None
-
-    # Optional scenario-level knobs (not tied to a layer). Phase 4.
+    L6: Optional[L6DigitalInformation] = None  # NEW
     scenario_duration_s: Optional[float] = 30.0
 
 
@@ -123,6 +132,10 @@ class TestScenarioBase(BaseModel):
     error_message: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    chunk_index: Optional[int] = None
+    start_time_sec: Optional[float] = None
+    end_time_sec: Optional[float] = None
+    evidence_chunk_key: Optional[str] = None
 
 
 class TestScenarioCreate(BaseModel):
@@ -155,6 +168,15 @@ class ScenarioBatchBase(BaseModel):
     status: str = "uploading"  # "uploading", "mapping", "reviewing", "generating", "complete"
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    status: str = "uploading"  # "uploading", "processing", "mapping", "reviewing", "generating", "complete", "failed"
+    # Video-pipeline fields (None for source="excel")
+    video_key: Optional[str] = None
+    video_filename: Optional[str] = None
+    video_size_bytes: Optional[int] = None
+    runpod_job_id: Optional[str] = None
+    duration_s: Optional[float] = None
+    processing_time_s: Optional[float] = None
+    error: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
