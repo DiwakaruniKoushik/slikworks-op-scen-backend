@@ -303,10 +303,11 @@ def map_runpod_to_scenarios(
         worker_id = s.get("id", len(out) + 1)
         scenario_id = _generate_scenario_id(batch_id, worker_id)
 
-        # Prepend worker's structured short name to description, no info lost
+        # Use the worker's short structured name as the display label.
+        # The long narrative description is dropped — engineer doesn't need it.
         name = (s.get("name") or "").strip()
         desc = (s.get("description") or "").strip()
-        full_description = f"{name}. {desc}" if name and desc else (name or desc)
+        display_label = name or desc
 
         # Build PEGASUS layers in your schema shape
         layers = {
@@ -329,7 +330,8 @@ def map_runpod_to_scenarios(
             "scenario_id": scenario_id,
             "batch_id": batch_id,
             "project_id": project_id,
-            "description": full_description,
+            "name": name,                  # short structured label from the worker
+            "description": display_label,  # mirror of name for shared display code
             "source": "video",
             "source_row": worker_id,
             "layers": layers,

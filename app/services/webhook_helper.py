@@ -38,6 +38,7 @@ ScenarioUpdateType = Literal[
     "comment_added",
     "comment_edited",
     "comment_deleted",
+    "status_changed", 
 ]
 
 

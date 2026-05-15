@@ -118,6 +118,7 @@ class TestScenarioBase(BaseModel):
     batch_id: str
     project_id: str
     description: str = ""
+    name: Optional[str] = None
     source: str = "excel"
     source_row: Optional[int] = None
     layers: PegasusLayers = PegasusLayers()
@@ -218,3 +219,9 @@ class ScenarioStatusUpdate(BaseModel):
     stage: str  # "xml", "validate", "render"
     status: str  # "started", "complete", "failed"
     data: Optional[Dict[str, Any]] = None
+    
+    
+class L2RoadsideInfrastructure(BaseModel):
+    signs: List[str] = Field(default_factory=list)
+    markings: List[str] = Field(default_factory=list)
+    roadside_features: List[str] = Field(default_factory=list)

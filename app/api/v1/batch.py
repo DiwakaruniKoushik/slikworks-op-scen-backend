@@ -537,6 +537,54 @@ class UpdateScenarioTemplateRequest(BaseModel):
     template_id: str
 
 
+class UpdateScenarioStatusRequest(BaseModel):
+    status: str  # "ready" | "needs_review"
+
+
+@router.patch("/batches/{batch_id}/scenarios/{scenario_id}/status")
+async def update_scenario_status(
+    batch_id: str,
+    scenario_id: str,
+    body: UpdateScenarioStatusRequest,
+    user: dict = Depends(verify_supabase_token),
+    _access: str = Depends(require_scenario_access),
+):
+    """Engineer-driven scenario status toggle. Only 'ready' and 'needs_review'
+    are user-settable here — other statuses (generating/complete/failed/error)
+    are system-driven."""
+    allowed = {"ready", "needs_review"}
+    if body.status not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Status must be one of {sorted(allowed)}",
+        )
+
+    db = await get_database()
+    result = await db.test_scenarios.update_one(
+        {"batch_id": batch_id, "scenario_id": scenario_id},
+        {"$set": {
+            "status": body.status,
+            "updated_at": datetime.now(timezone.utc),
+        }},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Scenario not found")
+
+    updated = await db.test_scenarios.find_one(
+        {"batch_id": batch_id, "scenario_id": scenario_id}, {"_id": 0}
+    )
+    project_id = (updated or {}).get("project_id")
+    if project_id:
+        fire_and_forget(trigger_scenario_update_webhook(
+            project_id=project_id,
+            user_email=user.get("email", "unknown"),
+            update_type="field",
+            batch_id=batch_id,
+            scenario_id=scenario_id,
+        ))
+
+    return {"scenario_id": scenario_id, "status": body.status, "scenario": updated}
+
 @router.patch("/batches/{batch_id}/scenarios/{scenario_id}/template")
 async def update_scenario_template(
     batch_id: str,
