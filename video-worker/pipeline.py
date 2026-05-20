@@ -1,574 +1,441 @@
 """
-SLIKWORKS Stage 1 — Video → PEGASUS Scenario Extraction Pipeline
-
-Refactored from Koushik's Colab notebook (Cell 03).
-Pure function: takes a video path + model/processor, returns scenarios dict.
-No external I/O (no R2, no RunPod). Easy to test in Colab or locally.
-
-After processing, the per-chunk MP4 files (chunk_000.mp4, chunk_001.mp4, ...) are
-left in work_dir for the caller to upload as evidence. The pipeline does NOT
-delete them — that's the caller's responsibility (handler.py uploads to R2
-then wipes work_dir).
+SLIKWORKS Stage 1 — Video → PEGASUS Pipeline (v2)
+Adds: lane+geometry counting, dual sign detection (RT-DETR + OWLv2 + VLM classify)
 """
-
-import os
-import subprocess
-import json
-import json5
-import re
-import math
-import time
-import torch
+import os, subprocess, json, re, math, time, shutil, torch
+import torchvision.ops as ops
+from PIL import Image
 from qwen_vl_utils import process_vision_info
 
+try:
+    import json5
+except ImportError:
+    json5 = None
 
-# ──────────────────────────────────────────────
-# CONFIG — same values as notebook
-# ──────────────────────────────────────────────
-PROC_FPS       = 10
-CHUNK_SECONDS  = 10.0
-CHUNK_OVERLAP  = 2.0
-NFRAMES        = 48       # 48 frames from 10s = 4.8fps
+# ── CONFIG ──
+PROC_FPS = 10
+CHUNK_SECONDS = 10.0
+CHUNK_OVERLAP = 2.0
+NFRAMES = 24
 MAX_NEW_TOKENS = 4096
+RT_CONF = 0.05
+RT_EVERY = 3
+OWL_CONF = 0.15
+OWL_FRAMES = 5
+MIN_TRACK = 3
+IOU_T = 0.3
+IOU_M = 0.5
 
+OWL_LABELS = [
+    "overhead highway sign", "green highway directional sign",
+    "electronic variable message sign", "lane assignment sign above road",
+    "overhead gantry sign", "large blue information sign",
+    "highway exit sign", "overhead speed limit sign",
+]
 
-# ──────────────────────────────────────────────
-# PEGASUS PROMPT (v4 — split visibility rules)
-# ──────────────────────────────────────────────
-PEGASUS_PROMPT = """You are analysing a SHORT segment of a dashcam video recorded from inside the ego vehicle.
-This segment is {chunk_dur:.1f} seconds long, sampled into {nframes} frames.
+# ── PROMPTS ──
+PEGASUS_PROMPT = """You are analysing a {chunk_dur:.1f}-second dashcam video segment ({nframes} frames).
 
-TASK: Identify ALL distinct driving scenarios visible in THIS segment. Do NOT assign start/end timestamps — the time window is the full segment.
+CRITICAL: ALWAYS output at least one scenario.
 
-=== VISIBILITY RULES (CRITICAL) ===
-Different object types have different relevance distances in dashcam video:
+L1: road_type ("highway"|"urban"|"rural"|"tunnel"|"parking"), road_geometry: null, lane_count: null, speed_limit_kmh or null
+L2: signs: [] (detected separately), markings (type+color), roadside_features
+L3: structure_type, entry_position_m: null
+L4: ego_speed_ms: null, ego_start_position_m: 0, npc_count (identifiable only), npc_vehicles
+L5: lighting, precipitation, sun_intensity
+L6: status: "not_available"
 
-VEHICLES / NPCs — STRICT near-to-mid zone (bottom 2/3 of frame):
-  Only count and report vehicles where you can clearly identify the vehicle TYPE (car vs truck vs van vs motorcycle).
-  If a vehicle is a small shape near the horizon and you cannot tell what type it is, EXCLUDE it from npc_count and npc_vehicles.
+Rules: signs=[], road_geometry=null, lane_count=null, ego_speed_ms=null. ISO 26262 style.
 
-SIGNS / SIGNALS — report if READABLE at any distance:
-  If you can READ the text on a sign (e.g. "Speed limit 60", "SERPONG 1") or clearly IDENTIFY the symbol (yield triangle, no U-turn circle, height restriction), report it — even if it appears in the upper portion of the frame.
-  Do NOT report signs you cannot read or identify (e.g. "distant green sign" or "blurry text" is not reportable).
-
-LANE COUNT — STRICT near zone (bottom 1/3 of frame):
-  Count lanes by looking at the road surface directly in front of the ego vehicle.
-  Count the number of lane boundaries (markings or road edges) visible at this point.
-  Do NOT count lanes visible only in perspective toward the horizon.
-
-ROAD MARKINGS — near zone only (bottom 1/3 of frame):
-  Report only markings clearly visible on the road surface close to the ego vehicle.
-  You must be able to describe the marking type (dashed, solid) and color (white, yellow).
-
-=== SCENARIO FORMAT ===
-
-NAME (3-7 words): [Ego action] + [context/trigger]
-Examples: "Lane following behind truck on highway", "Ego approaching toll plaza in traffic"
-
-DESCRIPTION (50-100 words, ISO 26262 structured style):
-Present tense, declarative statements. Order:
-1. Ego vehicle state and action (lane, maneuver, behaviour)
-2. Road geometry and infrastructure (road type, lanes, curvature, structures)
-3. Nearby road users (identifiable vehicles only — type, position, behaviour)
-4. Environmental conditions (lighting, weather, visibility)
-5. Readable signage, identifiable signals, or near-zone markings
-
-NO narrative or cinematic language. NO "the camera captures", "golden hues", "casting shadows".
-
-=== COUNTING AND ACCURACY RULES ===
-- lane_count: Count ONLY from road surface in bottom 1/3 of frame. Count lane boundaries you can see, not lanes inferred from distant perspective.
-- npc_count: Count ONLY vehicles where you can identify the type. Unidentifiable distant shapes are NOT NPCs.
-- signs: Report if you can read the text or identify the symbol. Yield sign, speed limit sign, directional sign — all reportable if identifiable. "Green sign in distance" is NOT reportable.
-- markings: Bottom 1/3 of frame only. Must describe type (dashed/solid) and color (white/yellow).
-- road_type: Must be one of "highway", "urban", "rural", "tunnel", "parking". Use "highway" for elevated roads and bridges with highway characteristics.
-
-=== PEGASUS LAYERS ===
-
-L1 — Road & Infrastructure:
-  - road_type: "highway" | "urban" | "rural" | "tunnel" | "parking"
-  - lane_count: integer 1-6 (NEAR zone only)
-  - speed_limit_kmh: integer OR null (ONLY if sign text is readable)
-
-L2 — Roadside Infrastructure:
-  - signs: list of signs with readable text or identifiable symbols (any distance if legible)
-  - markings: list of road markings visible in near zone only (bottom 1/3, must specify type and color)
-  - roadside_features: list of nearby roadside features (guardrail, barrier, lights, etc.)
-
-L3 — Temporary Modifications:
-  - structure_type: "intersection" | "roundabout" | "construction_zone" | "parking_zone" | "toll_plaza" | "none"
-  - entry_position_m: null (not measurable from dashcam — always null)
-
-L4 — Dynamic Objects:
-  - ego_speed_ms: null (always)
-  - ego_start_position_m: 0
-  - npc_count: integer (only vehicles where type is identifiable)
-  - npc_vehicles: list of identifiable vehicles only:
-      - type: "car" | "truck" | "motorcycle" | "bus" | "pedestrian" | "cyclist" | "van"
-      - position: relative to ego (e.g. "ahead in same lane", "adjacent left lane")
-      - behaviour: observable action (e.g. "traveling at similar speed", "braking", "merging right")
-
-L5 — Environment:
-  - lighting: "daylight" | "dusk" | "dawn" | "night"
-  - precipitation: "light_rain" | "heavy_rain" | "snow" | "fog" | "dry"
-  - sun_intensity: float 0.0-1.0
-
-L6 — Digital Information:
-  - status: "not_available"
-
-=== RULES ===
-- ONLY report what is clearly visible. Do NOT guess or hallucinate.
-- speed_limit_kmh: null unless sign text is legible.
-- ego_speed_ms: ALWAYS null.
-- entry_position_m: ALWAYS null (cannot measure distance from dashcam).
-- Vehicles at similar speed to ego are NOT stationary — say "traveling at similar speed".
-- Each scenario = one distinct driving situation in this segment.
-
-Output ONLY valid JSON, no prose, no markdown:
+Output ONLY JSON:
 {{
-  "scenarios": [
-    {{
-      "id": 1,
-      "name": "<structured name>",
-      "description": "<ISO 26262 description 50-100 words>",
-      "L1": {{"road_type": "<>", "lane_count": "<int>", "speed_limit_kmh": "<int or null>"}},
-      "L2": {{"signs": [], "markings": [], "roadside_features": []}},
-      "L3": {{"structure_type": "<>", "entry_position_m": null}},
-      "L4": {{"ego_speed_ms": null, "ego_start_position_m": 0, "npc_count": "<int>", "npc_vehicles": [{{"type":"<>","position":"<>","behaviour":"<>"}}]}},
-      "L5": {{"lighting": "<>", "precipitation": "<>", "sun_intensity": "<float>"}},
-      "L6": {{"status": "not_available"}}
-    }}
-  ]
+  "scenarios": [{{
+    "id":1, "name":"...", "description":"50-100 words ISO 26262",
+    "L1":{{"road_type":"highway","road_geometry":null,"lane_count":null,"speed_limit_kmh":null}},
+    "L2":{{"signs":[],"markings":["dashed white lane divider"],"roadside_features":["guardrail"]}},
+    "L3":{{"structure_type":"none","entry_position_m":null}},
+    "L4":{{"ego_speed_ms":null,"ego_start_position_m":0,"npc_count":1,"npc_vehicles":[{{"type":"car","position":"ahead","behaviour":"traveling"}}]}},
+    "L5":{{"lighting":"daylight","precipitation":"dry","sun_intensity":0.8}},
+    "L6":{{"status":"not_available"}}
+  }}]
 }}"""
 
+LANE_GEOM_PROMPT = """Dashcam image. Analyze:
+1. lane_count: travel lanes same direction. Include regular+turning+exit. Exclude shoulders/oncoming.
+2. road_geometry:
+   type: straight|merge|diverge|curve_left|curve_right|intersection|roundabout
+   EXIT ONLY/gore area/taper = diverge. On-ramp/acceleration lane = merge.
+   subtype: null or lane_drop|on_ramp|road_join|off_ramp|turn_lane_start|road_split
+   side: left|right|both|null
+   visual_cues: []
+JSON only: {{"lane_count":<int>,"road_geometry":{{"type":"...","subtype":null,"side":null,"visual_cues":[]}}}}"""
 
-# ──────────────────────────────────────────────
-# HELPERS
-# ──────────────────────────────────────────────
+SIGN_CLS_PROMPT = """Cropped dashcam image. Is this a TRAFFIC sign from a road authority?
+NOT: gas station prices, store signs, billboards, vehicle logos, commercial displays.
+If YES: {{"relevant":true,"category":"regulatory|warning|directional|information|traffic_signal","subtype":"...","text":"readable text or null"}}
+If NO: {{"relevant":false}}
+JSON only."""
 
+# ── HELPERS ──
 def fmt_ts(t):
-    """Convert seconds to HH:MM:SS.s timestamp string."""
-    if t is None:
-        return None
-    if isinstance(t, str):
-        return t
+    if t is None: return None
     t = max(0.0, float(t))
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t - h * 3600 - m * 60
+    h=int(t//3600); m=int((t%3600)//60); s=t-h*3600-m*60
     return f"{h:02d}:{m:02d}:{s:04.1f}"
 
-
-def robust_parse_scenarios(raw_text):
-    """Parse JSON scenarios from model output, handling truncation and markdown fences."""
-    txt = raw_text.strip()
+def _parse(raw):
+    txt = raw.strip()
     m = re.search(r"```(?:json)?\s*(.*?)\s*```", txt, re.S)
-    if m:
-        txt = m.group(1).strip()
+    if m: txt = m.group(1).strip()
+    for p in [json.loads]+([json5.loads] if json5 else []):
+        try: return p(txt)
+        except: pass
+    scns=[]; i=txt.find("[")
+    if i<0: return {"scenarios":[]}
+    d=0; st=None
+    for j in range(i+1,len(txt)):
+        if txt[j]=="{":
+            if d==0: st=j
+            d+=1
+        elif txt[j]=="}":
+            d-=1
+            if d==0 and st:
+                for p in [json.loads]+([json5.loads] if json5 else []):
+                    try: scns.append(p(txt[st:j+1])); break
+                    except: pass
+                st=None
+    return {"scenarios":scns}
 
-    # Try direct parse first
-    for parser in (json.loads, json5.loads):
-        try:
-            return parser(txt)
-        except Exception:
-            pass
-
-    # Fallback: walk and extract complete scenario objects
-    scenarios = []
-    i = txt.find("[")
-    if i < 0:
-        return {"scenarios": []}
-    depth = 0
-    start = None
-    for j in range(i + 1, len(txt)):
-        c = txt[j]
-        if c == "{":
-            if depth == 0:
-                start = j
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0 and start is not None:
-                obj_txt = txt[start:j + 1]
-                for parser in (json.loads, json5.loads):
-                    try:
-                        scenarios.append(parser(obj_txt))
-                        break
-                    except Exception:
-                        pass
-                start = None
-    return {"scenarios": scenarios}
-
-
-def dedup_scenarios(scenarios, similarity_threshold=0.85):
-    """Remove consecutive scenarios with >threshold word overlap (Jaccard)."""
-    if len(scenarios) < 2:
-        return scenarios
-    kept = [scenarios[0]]
-    for s in scenarios[1:]:
-        prev_words = set(kept[-1]["description"].lower().split())
-        curr_words = set(s["description"].lower().split())
-        if not prev_words or not curr_words:
-            kept.append(s)
-            continue
-        overlap = len(prev_words & curr_words) / max(len(prev_words | curr_words), 1)
-        if overlap < similarity_threshold:
-            kept.append(s)
-    removed = len(scenarios) - len(kept)
-    if removed > 0:
-        print(f"   ⚠ dedup removed {removed} near-identical scenarios")
-    return kept
-
-
-def _check_duration(path):
-    """Probe video duration using ffprobe."""
-    p = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", path],
-        capture_output=True, text=True,
-    )
+def _check_dur(path):
+    p=subprocess.run(["ffprobe","-v","quiet","-print_format","json","-show_format",path],capture_output=True,text=True)
     return float(json.loads(p.stdout)["format"]["duration"])
 
+def _iou(b1,b2):
+    x1=max(b1[0],b2[0]);y1=max(b1[1],b2[1]);x2=min(b1[2],b2[2]);y2=min(b1[3],b2[3])
+    i=max(0,x2-x1)*max(0,y2-y1)
+    return i/((b1[2]-b1[0])*(b1[3]-b1[1])+(b2[2]-b2[0])*(b2[3]-b2[1])-i+1e-6)
 
-# ──────────────────────────────────────────────
-# VIDEO PREPROCESSING
-# ──────────────────────────────────────────────
-
-def preprocess_video(original_path, work_dir):
-    """
-    Pre-downsample video to 720p CFR at PROC_FPS.
-    Multi-strategy VFR fix for dashcam files.
-    Returns (processed_video_path, original_duration).
-    """
-    proc_video = os.path.join(work_dir, "proc_720p.mp4")
-
-    # Probe original duration — ground truth
-    probe_orig = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", original_path],
-        capture_output=True, text=True,
-    )
-    orig_meta = json.loads(probe_orig.stdout)
-    orig_duration = float(orig_meta["format"]["duration"])
-    print(f"Original video: {original_path}  duration={orig_duration:.1f}s ({orig_duration / 60:.1f} min)")
-
-    # Common output flags shared by all strategies
-    out_flags = [
-        "-vsync", "cfr",
-        "-vf", f"scale=-2:720,fps={PROC_FPS}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-pix_fmt", "yuv420p", "-an",
-    ]
-
-    strategies = [
-        ("basic -vsync cfr", [
-            "ffmpeg", "-y",
-            "-i", original_path,
-            "-t", f"{orig_duration:.2f}",
-            *out_flags, proc_video
-        ]),
-        ("err_detect ignore_err", [
-            "ffmpeg", "-y",
-            "-err_detect", "ignore_err",
-            "-i", original_path,
-            "-t", f"{orig_duration:.2f}",
-            *out_flags, proc_video
-        ]),
-        ("fflags +genpts", [
-            "ffmpeg", "-y",
-            "-fflags", "+genpts",
-            "-i", original_path,
-            "-t", f"{orig_duration:.2f}",
-            *out_flags, proc_video
-        ]),
-    ]
-
-    success = False
-    for name, cmd in strategies:
-        if os.path.exists(proc_video):
-            os.remove(proc_video)
-        print(f"  Trying: {name} ...")
-        ff = subprocess.run(cmd, capture_output=True, text=True)
-        if ff.returncode != 0:
-            print(f"    ✗ ffmpeg failed")
-            continue
-        dur = _check_duration(proc_video)
-        if dur >= orig_duration - 2.0:
-            print(f"    ✓ {dur:.1f}s — matches original")
-            success = True
-            break
-        else:
-            print(f"    ✗ truncated to {dur:.1f}s")
-
-    # Strategy 4 (fallback): two-pass remux then re-encode
-    if not success:
-        print("  Trying: two-pass remux ...")
-        if os.path.exists(proc_video):
-            os.remove(proc_video)
-        remuxed = os.path.join(work_dir, "remuxed_tmp.mp4")
-        subprocess.run(
-            ["ffmpeg", "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err",
-             "-i", original_path, "-c", "copy", "-an", remuxed],
-            capture_output=True, text=True,
-        )
-        cmd_remux = ["ffmpeg", "-y", "-i", remuxed, "-t", f"{orig_duration:.2f}",
-                     *out_flags, proc_video]
-        subprocess.run(cmd_remux, capture_output=True, text=True)
-        try:
-            os.remove(remuxed)
-        except Exception:
-            pass
-        if os.path.exists(proc_video):
-            dur = _check_duration(proc_video)
-            if dur >= orig_duration - 2.0:
-                print(f"    ✓ {dur:.1f}s — matches original")
-                success = True
-            else:
-                print(f"    ✗ truncated to {dur:.1f}s")
-
-    if not success:
-        dur = _check_duration(proc_video) if os.path.exists(proc_video) else 0
-        print(f"  ⚠ All strategies truncated. Best result: {dur:.1f}s / {orig_duration:.1f}s")
-        print(f"  Proceeding with available video — last {orig_duration - dur:.1f}s will have no scenarios")
-
-    print("Pre-processing done.")
-    return proc_video, orig_duration
-
-
-# ──────────────────────────────────────────────
-# CHUNK EXTRACTION
-# ──────────────────────────────────────────────
-
-def extract_chunk(video_path, chunk_start, chunk_dur, chunk_path):
-    """Extract a chunk using output seeking (-ss after -i) for reliable decord reading."""
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", video_path,
-        "-ss", f"{chunk_start:.2f}",
-        "-t", f"{chunk_dur:.2f}",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        "-an",
-        chunk_path
-    ]
-    ff = subprocess.run(cmd, capture_output=True, text=True)
-    if ff.returncode != 0:
-        raise RuntimeError(f"ffmpeg chunk error: {ff.stderr[-500:]}")
-
-
-# ──────────────────────────────────────────────
-# PER-CHUNK INFERENCE
-# ──────────────────────────────────────────────
-
-def run_chunk(chunk_path, chunk_start, chunk_end, nframes, model, processor):
-    """Run Qwen3-VL inference on a single video chunk. Returns (parsed_dict, raw_string)."""
-    chunk_dur = chunk_end - chunk_start
-    prompt_text = PEGASUS_PROMPT.format(chunk_dur=chunk_dur, nframes=nframes)
-
-    messages = [{
-        "role": "user",
-        "content": [
-            {"type": "video", "video": chunk_path, "nframes": nframes,
-             "min_pixels": 256 * 28 * 28, "max_pixels": 768 * 28 * 28},
-            {"type": "text", "text": prompt_text}
-        ]
-    }]
-
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs, video_kwargs = process_vision_info(messages, return_video_kwargs=True)
-
-    if "fps" in video_kwargs:
-        fv = video_kwargs["fps"]
-        if isinstance(fv, list):
-            fv = float(fv[0]) if len(fv) > 0 else 1.0
-        video_kwargs["fps"] = float(fv)
-
-    inputs = processor(
-        text=[text], images=image_inputs, videos=video_inputs,
-        padding=True, return_tensors="pt", **video_kwargs
-    ).to(model.device)
-
+def _vlm_image(img_path, prompt, mdl, proc):
+    """Run VLM on a single image with a prompt."""
+    msgs=[{"role":"user","content":[{"type":"image","image":f"file://{img_path}"},{"type":"text","text":prompt}]}]
+    t=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True)
+    ii,vi=process_vision_info(msgs)
+    inp=proc(text=[t],images=ii,videos=vi,padding=True,return_tensors="pt").to(mdl.device)
     with torch.inference_mode():
-        out_ids = model.generate(
-            **inputs,
-            max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=False,
-            repetition_penalty=1.1,
-        )
+        oi=mdl.generate(**inp,max_new_tokens=256,do_sample=False,repetition_penalty=1.05)
+    return proc.batch_decode([o[len(i):] for i,o in zip(inp.input_ids,oi)],
+                             skip_special_tokens=True,clean_up_tokenization_spaces=False)[0].strip()
 
-    trimmed = [o[len(i):] for i, o in zip(inputs.input_ids, out_ids)]
-    raw = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-    return robust_parse_scenarios(raw), raw
+# ── VIDEO PREPROCESSING ──
+def preprocess_video(original_path, work_dir):
+    proc_video = os.path.join(work_dir, "proc_720p.mp4")
+    orig_dur = _check_dur(original_path)
+    print(f"Original: {orig_dur:.1f}s")
 
+    strats = [
+        ["ffmpeg","-y","-i",original_path,"-vf",f"scale=-2:720,fps={PROC_FPS}",
+         "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p",
+         "-an","-max_muxing_queue_size","1024",proc_video],
+        ["ffmpeg","-y","-fflags","+genpts","-i",original_path,"-vf",f"scale=-2:720,fps={PROC_FPS}",
+         "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p",
+         "-an","-max_muxing_queue_size","1024",proc_video],
+    ]
+    ok = False
+    for cmd in strats:
+        if os.path.exists(proc_video): os.remove(proc_video)
+        subprocess.run(cmd, capture_output=True, text=True)
+        if os.path.exists(proc_video) and _check_dur(proc_video) >= orig_dur - 2.0:
+            ok=True; break
+    if not ok:
+        print("  Fallback: using original")
+        proc_video = original_path
+    return proc_video, orig_dur
 
-# ──────────────────────────────────────────────
-# MAIN PIPELINE ENTRY POINT
-# ──────────────────────────────────────────────
+# ── CHUNK EXTRACTION ──
+def extract_chunk(video_path, cs, dur, cp):
+    cmd=["ffmpeg","-y","-i",video_path,"-ss",f"{cs:.2f}","-t",f"{dur:.2f}",
+         "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p","-an",
+         "-max_muxing_queue_size","1024",cp]
+    ff=subprocess.run(cmd,capture_output=True,text=True)
+    if ff.returncode!=0: raise RuntimeError(ff.stderr[-500:])
 
-def process_video(video_path, work_dir, model, processor):
-    """
-    Full Stage 1 pipeline: video → PEGASUS scenarios.
+# ── VLM CHUNK INFERENCE ──
+def run_chunk(chunk_path, cs, ce, nframes, mdl, proc):
+    cd = ce-cs
+    msgs=[{"role":"user","content":[
+        {"type":"video","video":chunk_path,"nframes":nframes,"min_pixels":256*28*28,"max_pixels":768*28*28},
+        {"type":"text","text":PEGASUS_PROMPT.format(chunk_dur=cd,nframes=nframes)}
+    ]}]
+    t=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True)
+    ii,vi,vk=process_vision_info(msgs,return_video_kwargs=True)
+    if "fps" in vk:
+        fv=vk["fps"]; vk["fps"]=float(fv[0]) if isinstance(fv,list) and fv else float(fv)
+    inp=proc(text=[t],images=ii,videos=vi,padding=True,return_tensors="pt",**vk).to(mdl.device)
+    with torch.inference_mode():
+        oi=mdl.generate(**inp,max_new_tokens=MAX_NEW_TOKENS,do_sample=False,repetition_penalty=1.1)
+    raw=proc.batch_decode([o[len(i):] for i,o in zip(inp.input_ids,oi)],
+                          skip_special_tokens=True,clean_up_tokenization_spaces=False)[0]
+    return _parse(raw), raw
 
-    Args:
-        video_path: Path to the input video (.mp4)
-        work_dir:   Directory for temp files (chunks, processed video)
-        model:      Loaded Qwen3VLForConditionalGeneration
-        processor:  Loaded AutoProcessor
-
-    Returns:
-        dict with keys:
-            - scenarios:     list of scenario dicts (PEGASUS format), each with 'chunk' field
-            - chunks_dir:    directory containing chunk_000.mp4, chunk_001.mp4, ...
-                             (caller is responsible for uploading + cleanup)
-            - chunk_records: list of per-chunk timing/diagnostic info
-            - duration_s:    video duration in seconds
-            - total_time_s:  total pipeline wall-clock time
-    """
-    pipeline_start = time.time()
-    os.makedirs(work_dir, exist_ok=True)
-
-    # ── 1. Pre-process video ──
-    proc_video, orig_duration = preprocess_video(video_path, work_dir)
-
-    # ── 2. Probe processed video duration ──
-    probe = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", proc_video],
-        capture_output=True, text=True,
-    )
-    meta = json.loads(probe.stdout)
-    duration_s = float(meta["format"]["duration"])
-
-    print(f"Processed video: {proc_video}  duration={duration_s:.1f}s ({fmt_ts(duration_s)})")
-    if abs(duration_s - orig_duration) > 2.0:
-        print(f"⚠ WARNING: processed ({duration_s:.1f}s) doesn't match original ({orig_duration:.1f}s)")
-        print(f"  Using original duration for chunk calculations")
-        duration_s = orig_duration
-    else:
-        print(f"✓ Duration matches original ({orig_duration:.1f}s)")
-
-    # ── 3. Calculate chunks ──
-    n_chunks = max(1, math.ceil((duration_s - CHUNK_OVERLAP) / (CHUNK_SECONDS - CHUNK_OVERLAP)))
-    print(f"Will process {n_chunks} chunks of ~{CHUNK_SECONDS:.0f}s (overlap {CHUNK_OVERLAP:.0f}s)")
-
-    # ── 4. Process each chunk ──
-    all_scenarios = []
-    chunk_records = []
-    step = CHUNK_SECONDS - CHUNK_OVERLAP
-
-    for ci in range(n_chunks):
-        cs = ci * step
-        ce = min(duration_s, cs + CHUNK_SECONDS)
-        if ce - cs < 1.0:
-            break
-
-        chunk_dur = ce - cs
-        chunk_available_frames = int(chunk_dur * PROC_FPS)
-        chunk_nframes = min(NFRAMES, max(2, chunk_available_frames))
-        chunk_path = os.path.join(work_dir, f"chunk_{ci:03d}.mp4")
-
-        # Extract chunk
-        try:
-            extract_chunk(proc_video, cs, chunk_dur, chunk_path)
-        except RuntimeError as e:
-            print(f"   ⚠ chunk {ci + 1} extraction failed: {e} — skipping")
-            continue
-
-        print(f"\n--- Chunk {ci + 1}/{n_chunks}  {fmt_ts(cs)} -> {fmt_ts(ce)}  "
-              f"({chunk_dur:.1f}s, {chunk_nframes} frames) ---")
-
-        # Inference with retry
-        t0 = time.time()
-        try:
-            parsed, raw = run_chunk(chunk_path, cs, ce, chunk_nframes, model, processor)
-        except Exception as e:
-            print(f"   ⚠ chunk {ci + 1} failed: {e}")
-            print(f"   retrying once...")
-            try:
-                extract_chunk(proc_video, cs, chunk_dur, chunk_path)
-                parsed, raw = run_chunk(chunk_path, cs, ce, chunk_nframes, model, processor)
-            except Exception as e2:
-                print(f"   ⚠ chunk {ci + 1} failed again: {e2} — skipping")
-                # Don't delete chunk — keep what we have, caller handles cleanup
-                continue
-        dt = time.time() - t0
-        chunk_scn = parsed.get("scenarios", []) or []
-
-        # Diagnostics
-        approx_tokens = len(raw.split())
-        print(f"   raw output ~{approx_tokens} words ({len(raw)} chars)")
-
-        if len(chunk_scn) == 0:
-            print(f"   DEBUG raw: {repr(raw[:300])}")
-
-        # Attach chunk-level timestamps to each scenario
-        for s in chunk_scn:
-            all_scenarios.append({
-                "id": len(all_scenarios) + 1,
-                "name": s.get("name", ""),
-                "description": s.get("description", ""),
-                "start_time_sec": round(cs, 2),
-                "end_time_sec": round(ce, 2),
-                "start_timestamp": fmt_ts(cs),
-                "end_timestamp": fmt_ts(ce),
-                "duration_sec": round(ce - cs, 2),
-                "chunk": ci,
-                "L1": s.get("L1", {}),
-                "L2": s.get("L2", {}),
-                "L3": s.get("L3", {}),
-                "L4": s.get("L4", {}),
-                "L5": s.get("L5", {}),
-                "L6": s.get("L6", {"status": "not_available"}),
-            })
-
-        chunk_records.append({
-            "chunk": ci, "start": cs, "end": ce,
-            "n_scenarios": len(chunk_scn), "nframes": chunk_nframes, "seconds": dt,
-        })
-        print(f"   parsed {len(chunk_scn)} scenarios in {dt:.1f}s")
-
-        if len(chunk_scn) > 6:
-            print(f"   ⚠ anomalous chunk: {len(chunk_scn)} scenarios (expected ≤5 for {CHUNK_SECONDS:.0f}s chunk)")
-
-        # NOTE: chunk_path is NOT deleted here — caller uploads it to R2 and cleans up
-
-    # ── 5. Dedup, sort, post-process ──
-    all_scenarios = dedup_scenarios(all_scenarios)
-    all_scenarios.sort(key=lambda s: (s["start_time_sec"], s["end_time_sec"]))
-    for i, s in enumerate(all_scenarios, 1):
-        s["id"] = i
-
-    # NPC count validation
-    npc_fixes = 0
-    for s in all_scenarios:
-        L4 = s.get("L4", {})
-        vehicles = L4.get("npc_vehicles", [])
-        reported = L4.get("npc_count", 0)
-        if reported != len(vehicles):
-            L4["npc_count"] = len(vehicles)
-            s.setdefault("corrections", []).append(f"npc_count {reported}→{len(vehicles)}")
-            npc_fixes += 1
-    if npc_fixes:
-        print(f"   ⚠ npc validation: fixed {npc_fixes} mismatched npc_count values")
-
-    # ── 6. Summary ──
-    total_time = time.time() - pipeline_start
-    print(f"\n=== TOTAL: {len(all_scenarios)} scenarios across {len(chunk_records)} chunks ===")
-    print(f"=== Total pipeline time: {total_time:.1f}s ===\n")
-    for s in all_scenarios:
-        corrections = s.get("corrections", [])
-        corr_str = f"  ⚠ [{', '.join(corrections)}]" if corrections else ""
-        print(f"[scn_{s['id']:02d}] {s['start_timestamp']} -> {s['end_timestamp']} "
-              f"({s['duration_sec']}s) {s['name']}  [chunk {s['chunk']:03d}]{corr_str}")
-
-    # Clean up processed video (chunks stay — caller handles them)
+# ── LANE + GEOMETRY ──
+def count_lanes_geometry(video_path, cs, dur, mdl, proc):
+    mid=cs+dur/2; fp=os.path.join("/tmp",f"_lane_{os.getpid()}.jpg")
+    subprocess.run(["ffmpeg","-y","-ss",f"{mid:.2f}","-i",video_path,"-frames:v","1","-q:v","2",fp],
+                   capture_output=True,text=True)
+    if not os.path.exists(fp): return None,None
     try:
-        os.remove(proc_video)
-    except Exception:
-        pass
+        img=Image.open(fp); w,h=img.size
+        crop=img.crop((0,0,w,int(h*0.75)))
+        cp=fp.replace(".jpg","_c.jpg"); crop.save(cp,quality=90)
+        raw=_vlm_image(cp,LANE_GEOM_PROMPT,mdl,proc)
+        clean=re.sub(r"```(?:json)?\s*|\s*```","",raw).strip()
+        r=None
+        for p in [json.loads]+([json5.loads] if json5 else []):
+            try: r=p(clean); break
+            except: pass
+        if not r: return None,None
+        lc=r.get("lane_count"); g=r.get("road_geometry")
+        if not(isinstance(lc,int) and 1<=lc<=8): lc=None
+        if isinstance(g,dict):
+            if g.get("type") not in {"straight","merge","diverge","curve_left","curve_right","intersection","roundabout"}: g=None
+        else: g=None
+        return lc,g
+    except: return None,None
+    finally:
+        for p in [fp,fp.replace(".jpg","_c.jpg")]:
+            try: os.remove(p)
+            except: pass
+
+# ── SIGN DETECTION ──
+def detect_signs(original_video, cs, cd, ci, signs_dir, mdl, proc, detectors):
+    sm=detectors.get("sign_model"); sp=detectors.get("sign_processor"); ow=detectors.get("owlv2")
+    if not sm and not ow: return []
+
+    fd=os.path.join("/tmp",f"_sf_{os.getpid()}_{ci}")
+    os.makedirs(fd,exist_ok=True)
+    subprocess.run(["ffmpeg","-y","-ss",f"{cs:.2f}","-t",f"{cd:.2f}","-i",original_video,
+                    "-vf",f"fps={PROC_FPS}","-q:v","2",f"{fd}/f_%04d.jpg"],capture_output=True,text=True)
+    ff=sorted([f for f in os.listdir(fd) if f.endswith(".jpg")])
+    if not ff: shutil.rmtree(fd,ignore_errors=True); return []
+    n=len(ff)
+
+    # RT-DETR
+    ad=[]; rc=0
+    if sm and sp:
+        for fi,fn in enumerate(ff):
+            if fi%RT_EVERY!=0: continue
+            img=Image.open(os.path.join(fd,fn)); w,h=img.size
+            inp={k:v.cuda() for k,v in sp(images=img,return_tensors="pt").items()}
+            with torch.inference_mode(): out=sm(**inp)
+            res=sp.post_process_object_detection(out,threshold=RT_CONF,target_sizes=torch.tensor([[h,w]]).cuda())[0]
+            ds=[]
+            for b,s in zip(res["boxes"],res["scores"]):
+                x1,y1,x2,y2=b.cpu().tolist(); bw=x2-x1; bh=y2-y1
+                if bw<15 or bh<15 or bw>w*.5 or bh>h*.5: continue
+                ds.append({"bbox":[x1,y1,x2,y2],"score":s.item(),"area":bw*bh,"source":"rtdetr"})
+            ds.sort(key=lambda d:-d["score"]); ds=ds[:10]
+            if ds: ad.append((fi,cs+fi/PROC_FPS,ds)); rc+=len(ds)
+
+    # OWLv2
+    oc=0
+    if ow:
+        for fi in [min(int(n*f),n-1) for f in [.1,.3,.5,.7,.9]]:
+            img=Image.open(os.path.join(fd,ff[fi])); w,h=img.size
+            sc=720/h; sm2=img.resize((int(w*sc),720),Image.BILINEAR)
+            rs=ow(sm2,candidate_labels=OWL_LABELS,threshold=OWL_CONF)
+            if not rs: continue
+            bx=torch.tensor([[r["box"]["xmin"],r["box"]["ymin"],r["box"]["xmax"],r["box"]["ymax"]] for r in rs],dtype=torch.float32)
+            sc2=torch.tensor([r["score"] for r in rs],dtype=torch.float32)
+            keep=ops.nms(bx,sc2,iou_threshold=0.5); kept=[rs[i] for i in keep[:10]]
+            od=[]
+            for r in kept:
+                b=r["box"];x1=int(b["xmin"]/sc);y1=int(b["ymin"]/sc);x2=int(b["xmax"]/sc);y2=int(b["ymax"]/sc)
+                bw=x2-x1;bh=y2-y1
+                if bw<30 or bh<20 or bw>w*.6 or bh>h*.6: continue
+                od.append({"bbox":[x1,y1,x2,y2],"score":r["score"],"area":bw*bh,"source":"owlv2"})
+            if not od: continue
+            ft=cs+fi/PROC_FPS; ex=None
+            for idx,(fi2,_,_) in enumerate(ad):
+                if abs(fi2-fi)<=1: ex=idx; break
+            if ex is not None:
+                old=ad[ex][2]; nw=[d for d in od if not any(_iou(d["bbox"],r["bbox"])>IOU_M for r in old)]
+                ad[ex]=(ad[ex][0],ad[ex][1],old+nw); oc+=len(nw)
+            else: ad.append((fi,ft,od)); oc+=len(od)
+
+    if not ad: shutil.rmtree(fd,ignore_errors=True); return []
+    print(f"      RT-DETR:{rc} OWLv2:{oc}")
+
+    # Track
+    trks=[]
+    for fi,ft,ds in ad:
+        for d in ds:
+            mt=False
+            for tr in trks:
+                la=tr[-1]
+                if fi-la[0]>5: continue
+                if _iou(d["bbox"],la[1])>IOU_T: tr.append((fi,d["bbox"],d["score"],d["area"],d.get("source","?"))); mt=True; break
+            if not mt: trks.append([(fi,d["bbox"],d["score"],d["area"],d.get("source","?"))])
+
+    vl=[]
+    for tr in trks:
+        sr=[f[4] for f in tr]; mf=1 if "owlv2" in sr else MIN_TRACK
+        if len(tr)>=mf:
+            b=max(tr,key=lambda f:f[3])
+            vl.append({"bbox":b[1],"score":b[2],"best_fi":b[0],"track_len":len(tr),
+                        "source":"owlv2" if "owlv2" in sr else "rtdetr"})
+    print(f"      {len(vl)} unique after tracking")
+
+    # Split cap
+    rt=sorted([s for s in vl if s["source"]=="rtdetr"],key=lambda s:-s["score"])[:20]
+    ow2=sorted([s for s in vl if s["source"]=="owlv2"],key=lambda s:-s["score"])[:20]
+    cands=sorted(rt+ow2,key=lambda s:-s["score"])
+
+    # Classify + crop
+    conf=[]
+    for sg in cands:
+        fi=sg["best_fi"]; fn=ff[fi] if fi<len(ff) else ff[-1]; fp=os.path.join(fd,fn)
+        if not os.path.exists(fp): continue
+        img=Image.open(fp); w,h=img.size
+        x1,y1,x2,y2=sg["bbox"]; bw=x2-x1; bh=y2-y1
+        px=int(bw*.3); py=int(bh*.3)
+        cr=img.crop((max(0,int(x1-px)),max(0,int(y1-py)),min(w,int(x2+px)),min(h,int(y2+py))))
+        cp=os.path.join("/tmp",f"_cls_{os.getpid()}.jpg"); cr.save(cp,quality=90)
+        raw=_vlm_image(cp,SIGN_CLS_PROMPT,mdl,proc)
+        clean=re.sub(r"```(?:json)?\s*|\s*```","",raw).strip()
+        r=None
+        for p in [json.loads]+([json5.loads] if json5 else []):
+            try: r=p(clean); break
+            except: pass
+        try: os.remove(cp)
+        except: pass
+        if not r or not r.get("relevant"): continue
+        cn=f"chunk_{ci:02d}_sign{len(conf)}.jpg"; cr.save(os.path.join(signs_dir,cn),quality=90)
+        conf.append({"category":r.get("category","?"),"subtype":r.get("subtype","?"),
+                      "text":r.get("text"),"readable":r.get("text") is not None,
+                      "snapshot_file":cn,"detection_score":sg["score"],
+                      "track_length":sg["track_len"],"detector":sg["source"],
+                      "bbox":[int(x) for x in sg["bbox"]]})
+
+    # Dedup by text
+    if conf:
+        seen={}; dd=[]
+        for s in conf:
+            t=(s.get("text") or "").strip().lower()
+            if not t or t in ("null","none","--"): dd.append(s); continue
+            if t not in seen: seen[t]=len(dd); dd.append(s)
+            elif s["detection_score"]>dd[seen[t]]["detection_score"]: dd[seen[t]]=s
+        conf=dd
+
+    shutil.rmtree(fd,ignore_errors=True)
+    return conf
+
+# ── DEDUP ──
+def dedup_scenarios(scenarios, th=0.85):
+    if len(scenarios)<2: return scenarios
+    kept=[scenarios[0]]
+    for s in scenarios[1:]:
+        p=set(kept[-1]["description"].lower().split()); c=set(s["description"].lower().split())
+        if not p or not c: kept.append(s); continue
+        if len(p&c)/max(len(p|c),1)<th: kept.append(s)
+    return kept
+
+# ── MAIN PIPELINE ──
+def process_video(video_path, work_dir, model, processor, detectors=None):
+    if detectors is None: detectors = {}
+    t_start = time.time()
+    os.makedirs(work_dir, exist_ok=True)
+    frames_dir = os.path.join(work_dir, "frames")
+    signs_dir = os.path.join(work_dir, "signs")
+    os.makedirs(frames_dir, exist_ok=True)
+    os.makedirs(signs_dir, exist_ok=True)
+
+    proc_video, orig_dur = preprocess_video(video_path, work_dir)
+    duration_s = _check_dur(proc_video)
+    if abs(duration_s - orig_dur) > 2.0: duration_s = orig_dur
+
+    nc = max(1, math.ceil((duration_s - CHUNK_OVERLAP) / (CHUNK_SECONDS - CHUNK_OVERLAP)))
+    step = CHUNK_SECONDS - CHUNK_OVERLAP
+    print(f"{nc} chunks")
+
+    all_scn = []; chunk_recs = []
+
+    for ci in range(nc):
+        cs = ci*step; ce = min(duration_s, cs+CHUNK_SECONDS)
+        if ce-cs<1: break
+        cd = ce-cs; cnf = min(NFRAMES, max(2, int(cd*PROC_FPS)))
+        cp = os.path.join(work_dir, f"chunk_{ci:03d}.mp4")
+
+        try: extract_chunk(proc_video, cs, cd, cp)
+        except: print(f"  chunk {ci+1} failed"); continue
+
+        print(f"\n--- Chunk {ci+1}/{nc} {fmt_ts(cs)}->{fmt_ts(ce)} ({cd:.1f}s) ---")
+
+        # A: VLM scenarios
+        t0=time.time()
+        try: parsed,raw=run_chunk(cp,cs,ce,cnf,model,processor)
+        except:
+            try: extract_chunk(proc_video,cs,cd,cp); parsed,raw=run_chunk(cp,cs,ce,cnf,model,processor)
+            except: continue
+        cscn = parsed.get("scenarios",[]) or []
+        print(f"  {len(cscn)} scenarios ({time.time()-t0:.0f}s)")
+
+        # B: Lane + geometry
+        t1=time.time()
+        lc,geom = count_lanes_geometry(proc_video, cs, cd, model, processor)
+        if lc:
+            for s in cscn: s.setdefault("L1",{})["lane_count"]=lc
+        if geom:
+            for s in cscn: s.setdefault("L1",{})["road_geometry"]=geom
+        print(f"  lanes={lc} geom={geom.get('type') if geom else None} ({time.time()-t1:.1f}s)")
+
+        # C: Signs
+        t2=time.time()
+        signs = detect_signs(video_path, cs, cd, ci, signs_dir, model, processor, detectors)
+        if signs:
+            for s in cscn: s.setdefault("L2",{})["signs"]=signs
+        print(f"  {len(signs)} signs ({time.time()-t2:.0f}s)")
+
+        # D: Evidence frames
+        evf=[]
+        for fi,ft in enumerate([cs+i*cd/4 for i in range(5)]):
+            fn=f"chunk_{ci:02d}_frame{fi}_{ft:.1f}s.jpg"; fp=os.path.join(frames_dir,fn)
+            if subprocess.run(["ffmpeg","-y","-ss",f"{ft:.3f}","-i",proc_video,"-frames:v","1",
+                              "-q:v","2",fp],capture_output=True,text=True).returncode==0:
+                evf.append(fn)
+
+        for s in cscn:
+            all_scn.append({
+                "id":len(all_scn)+1,"name":s.get("name",""),"description":s.get("description",""),
+                "start_time_sec":round(cs,2),"end_time_sec":round(ce,2),
+                "start_timestamp":fmt_ts(cs),"end_timestamp":fmt_ts(ce),
+                "duration_sec":round(cd,2),"chunk":ci,
+                "L1":s.get("L1",{}),"L2":s.get("L2",{}),"L3":s.get("L3",{}),
+                "L4":s.get("L4",{}),"L5":s.get("L5",{}),
+                "L6":s.get("L6",{"status":"not_available"}),
+                "evidence_frames":evf,
+            })
+        chunk_recs.append({"chunk":ci,"start":cs,"end":ce,"n_scenarios":len(cscn)})
+
+    # Post-process
+    all_scn = dedup_scenarios(all_scn)
+    all_scn.sort(key=lambda s:(s["start_time_sec"],s["end_time_sec"]))
+    for i,s in enumerate(all_scn,1): s["id"]=i
+    for s in all_scn:
+        l4=s.get("L4",{}); vs=l4.get("npc_vehicles",[]); rp=l4.get("npc_count",0)
+        if rp!=len(vs): l4["npc_count"]=len(vs)
+
+    total_t = time.time()-t_start
+    print(f"\nTotal: {len(all_scn)} scenarios in {total_t:.0f}s")
+
+    try: os.remove(proc_video)
+    except: pass
 
     return {
-        "scenarios": all_scenarios,
-        "chunks_dir": work_dir,   # chunk_000.mp4, chunk_001.mp4, ... live here
-        "chunk_records": chunk_records,
+        "scenarios": all_scn,
+        "chunks_dir": work_dir,
+        "frames_dir": frames_dir,
+        "signs_dir": signs_dir,
+        "chunk_records": chunk_recs,
         "duration_s": duration_s,
-        "total_time_s": round(total_time, 2),
+        "total_time_s": round(total_t, 2),
     }

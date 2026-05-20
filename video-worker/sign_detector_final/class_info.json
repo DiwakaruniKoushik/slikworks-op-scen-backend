@@ -1,0 +1,20 @@
+{
+  "model": "PekingU/rtdetr_v2_r50vd",
+  "num_classes": 2,
+  "task": "binary_sign_detection",
+  "id2label": {
+    "0": "background",
+    "1": "traffic_sign"
+  },
+  "label2id": {
+    "background": 0,
+    "traffic_sign": 1
+  },
+  "training": {
+    "epochs": 15,
+    "best_epoch": 13,
+    "best_val_loss": 7.838515613017938,
+    "train_images": 5119,
+    "val_images": 1557
+  }
+}
