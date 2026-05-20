@@ -1,5 +1,5 @@
 """
-SLIKWORKS Stage 1 — Video → PEGASUS Pipeline (v2)
+SLIKWORKS Stage 1 — Video -> PEGASUS Pipeline (v2)
 Adds: lane+geometry counting, dual sign detection (RT-DETR + OWLv2 + VLM classify)
 """
 import os, subprocess, json, re, math, time, shutil, torch
@@ -116,7 +116,6 @@ def _iou(b1,b2):
     return i/((b1[2]-b1[0])*(b1[3]-b1[1])+(b2[2]-b2[0])*(b2[3]-b2[1])-i+1e-6)
 
 def _vlm_image(img_path, prompt, mdl, proc):
-    """Run VLM on a single image with a prompt."""
     msgs=[{"role":"user","content":[{"type":"image","image":f"file://{img_path}"},{"type":"text","text":prompt}]}]
     t=proc.apply_chat_template(msgs,tokenize=False,add_generation_prompt=True)
     ii,vi=process_vision_info(msgs)
@@ -131,7 +130,6 @@ def preprocess_video(original_path, work_dir):
     proc_video = os.path.join(work_dir, "proc_720p.mp4")
     orig_dur = _check_dur(original_path)
     print(f"Original: {orig_dur:.1f}s")
-
     strats = [
         ["ffmpeg","-y","-i",original_path,"-vf",f"scale=-2:720,fps={PROC_FPS}",
          "-c:v","libx264","-preset","veryfast","-crf","23","-pix_fmt","yuv420p",
@@ -311,19 +309,15 @@ def detect_signs(original_video, cs, cd, ci, signs_dir, mdl, proc, detectors):
         if not r or not r.get("relevant"): continue
         cn=f"chunk_{ci:02d}_sign{len(conf)}.jpg"; cr.save(os.path.join(signs_dir,cn),quality=90)
         conf.append({"category":r.get("category","?"),"subtype":r.get("subtype","?"),
-                      "text":r.get("text"),"readable":r.get("text") is not None,
-                      "snapshot_file":cn,"detection_score":sg["score"],
-                      "track_length":sg["track_len"],"detector":sg["source"],
-                      "bbox":[int(x) for x in sg["bbox"]]})
+                      "snapshot_file":cn,"detection_score":sg["score"]})
 
-    # Dedup by text
+    # Dedup by category+subtype
     if conf:
         seen={}; dd=[]
         for s in conf:
-            t=(s.get("text") or "").strip().lower()
-            if not t or t in ("null","none","--"): dd.append(s); continue
-            if t not in seen: seen[t]=len(dd); dd.append(s)
-            elif s["detection_score"]>dd[seen[t]]["detection_score"]: dd[seen[t]]=s
+            key = f"{s.get('category','')}/{s.get('subtype','')}".lower()
+            if key not in seen: seen[key]=len(dd); dd.append(s)
+            elif s["detection_score"]>dd[seen[key]]["detection_score"]: dd[seen[key]]=s
         conf=dd
 
     shutil.rmtree(fd,ignore_errors=True)
@@ -344,9 +338,7 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
     if detectors is None: detectors = {}
     t_start = time.time()
     os.makedirs(work_dir, exist_ok=True)
-    frames_dir = os.path.join(work_dir, "frames")
     signs_dir = os.path.join(work_dir, "signs")
-    os.makedirs(frames_dir, exist_ok=True)
     os.makedirs(signs_dir, exist_ok=True)
 
     proc_video, orig_dur = preprocess_video(video_path, work_dir)
@@ -395,14 +387,6 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
             for s in cscn: s.setdefault("L2",{})["signs"]=signs
         print(f"  {len(signs)} signs ({time.time()-t2:.0f}s)")
 
-        # D: Evidence frames
-        evf=[]
-        for fi,ft in enumerate([cs+i*cd/4 for i in range(5)]):
-            fn=f"chunk_{ci:02d}_frame{fi}_{ft:.1f}s.jpg"; fp=os.path.join(frames_dir,fn)
-            if subprocess.run(["ffmpeg","-y","-ss",f"{ft:.3f}","-i",proc_video,"-frames:v","1",
-                              "-q:v","2",fp],capture_output=True,text=True).returncode==0:
-                evf.append(fn)
-
         for s in cscn:
             all_scn.append({
                 "id":len(all_scn)+1,"name":s.get("name",""),"description":s.get("description",""),
@@ -412,7 +396,6 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
                 "L1":s.get("L1",{}),"L2":s.get("L2",{}),"L3":s.get("L3",{}),
                 "L4":s.get("L4",{}),"L5":s.get("L5",{}),
                 "L6":s.get("L6",{"status":"not_available"}),
-                "evidence_frames":evf,
             })
         chunk_recs.append({"chunk":ci,"start":cs,"end":ce,"n_scenarios":len(cscn)})
 
@@ -433,7 +416,6 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
     return {
         "scenarios": all_scn,
         "chunks_dir": work_dir,
-        "frames_dir": frames_dir,
         "signs_dir": signs_dir,
         "chunk_records": chunk_recs,
         "duration_s": duration_s,

@@ -56,24 +56,33 @@ def handler(event):
         local_vid = os.path.join(wd, "input.mp4")
         download_video(video_key, local_vid)
         result = process_video(local_vid, wd, model, processor, detectors)
+
+        # Upload chunk videos to R2
         ck = upload_chunks(result["chunks_dir"], result["chunk_records"], job_id)
-        fk = upload_directory(result.get("frames_dir",""), f"jobs/{job_id}/frames", "image/jpeg") if result.get("frames_dir") else {}
+
+        # Upload sign crops to R2
         sk = upload_directory(result.get("signs_dir",""), f"jobs/{job_id}/signs", "image/jpeg") if result.get("signs_dir") else {}
+
+        # Attach R2 keys to scenarios
         for s in result["scenarios"]:
             s["evidence_chunk_key"] = ck.get(s.get("chunk"))
-            s["evidence_frame_keys"] = [fk[f] for f in s.get("evidence_frames",[]) if f in fk]
             for sg in s.get("L2",{}).get("signs",[]):
-                if isinstance(sg,dict) and sg.get("snapshot_file"): sg["snapshot_key"]=sk.get(sg["snapshot_file"])
+                if isinstance(sg, dict) and sg.get("snapshot_file"):
+                    sg["snapshot_key"] = sk.get(sg["snapshot_file"])
+
         dt = time.time()-t0
-        print(f"[JOB {job_id}] Done: {len(result['scenarios'])}scn {len(fk)}frames {len(sk)}signs ({dt:.0f}s)")
-        return {"job_id":job_id,"status":"completed","video_key":video_key,
-                "duration_s":result["duration_s"],"total_scenarios":len(result["scenarios"]),
-                "total_frames":len(fk),"total_sign_crops":len(sk),
-                "processing_time_s":result["total_time_s"],"total_job_time_s":round(dt,2),
-                "scenarios":result["scenarios"],"chunk_records":result["chunk_records"]}
+        print(f"[JOB {job_id}] Done: {len(result['scenarios'])}scn {len(sk)}signs ({dt:.0f}s)")
+        return {
+            "job_id": job_id, "status": "completed", "video_key": video_key,
+            "duration_s": result["duration_s"], "total_scenarios": len(result["scenarios"]),
+            "total_sign_crops": len(sk),
+            "processing_time_s": result["total_time_s"], "total_job_time_s": round(dt,2),
+            "scenarios": result["scenarios"], "chunk_records": result["chunk_records"],
+        }
     except Exception as e:
         print(f"[JOB {job_id}] FAILED: {e}")
-        return {"job_id":job_id,"status":"failed","error":str(e),"processing_time_s":round(time.time()-t0,2)}
+        return {"job_id": job_id, "status": "failed", "error": str(e),
+                "processing_time_s": round(time.time()-t0,2)}
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
