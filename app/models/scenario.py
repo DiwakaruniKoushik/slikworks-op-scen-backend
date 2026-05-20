@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 class L1RoadLevel(BaseModel):
     road_type: Optional[str] = None
     road_file: Optional[str] = None
+    road_geometry: Optional[Dict[str, Any]] = None  # {type, subtype, side, visual_cues}
     tunnel_length_m: Optional[float] = None
     lane_count: Optional[int] = None
     speed_limit_kmh: Optional[float] = None
@@ -137,6 +138,7 @@ class TestScenarioBase(BaseModel):
     start_time_sec: Optional[float] = None
     end_time_sec: Optional[float] = None
     evidence_chunk_key: Optional[str] = None
+    evidence_frame_keys: Optional[List[str]] = None
 
 
 class TestScenarioCreate(BaseModel):
@@ -221,7 +223,3 @@ class ScenarioStatusUpdate(BaseModel):
     data: Optional[Dict[str, Any]] = None
     
     
-class L2RoadsideInfrastructure(BaseModel):
-    signs: List[str] = Field(default_factory=list)
-    markings: List[str] = Field(default_factory=list)
-    roadside_features: List[str] = Field(default_factory=list)

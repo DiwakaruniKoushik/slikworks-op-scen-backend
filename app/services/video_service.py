@@ -353,6 +353,7 @@ def map_runpod_to_scenarios(
             "start_time_sec": s.get("start_time_sec"),
             "end_time_sec": s.get("end_time_sec"),
             "evidence_chunk_key": s.get("evidence_chunk_key"),
+            "evidence_frame_keys": s.get("evidence_frame_keys", []),
         }
         out.append(doc)
 
@@ -367,15 +368,23 @@ def attach_presigned_urls(
     scenarios: List[dict],
     video_key: Optional[str],
 ) -> dict:
-    """
-    Build the review-state response: presigned URLs for each scenario's
-    evidence chunk + the original full video.
-    """
     enriched = []
     for s in scenarios:
         s = {k: v for k, v in s.items() if k != "_id"}
         chunk_key = s.get("evidence_chunk_key")
         s["evidence_chunk_url"] = get_presigned_url(chunk_key) if chunk_key else None
+
+        # Evidence frame URLs
+        s["evidence_frame_urls"] = [
+            get_presigned_url(k) for k in (s.get("evidence_frame_keys") or []) if k
+        ]
+
+        # Sign crop URLs
+        signs = (s.get("layers") or {}).get("L2", {}).get("signs", [])
+        for sign in signs:
+            if isinstance(sign, dict) and sign.get("snapshot_key"):
+                sign["snapshot_url"] = get_presigned_url(sign["snapshot_key"])
+
         enriched.append(s)
 
     return {
