@@ -48,7 +48,7 @@ class L5Environment(BaseModel):
 class L2RoadsideInfrastructure(BaseModel):
     signs: List[Dict[str, Any]] = []
     markings: List[Dict[str, Any]] = []
-    roadside_features: List[Dict[str, Any]] = []
+    roadside_features: List[str] = []
 
 
 class L6DigitalInformation(BaseModel):
@@ -139,6 +139,7 @@ class TestScenarioBase(BaseModel):
     end_time_sec: Optional[float] = None
     evidence_chunk_key: Optional[str] = None
     evidence_frame_keys: Optional[List[str]] = None
+    scenario_group: Optional[str] = None
 
 
 class TestScenarioCreate(BaseModel):

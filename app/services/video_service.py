@@ -354,6 +354,7 @@ def map_runpod_to_scenarios(
             "end_time_sec": s.get("end_time_sec"),
             "evidence_chunk_key": s.get("evidence_chunk_key"),
             "evidence_frame_keys": s.get("evidence_frame_keys", []),
+            "scenario_group": s.get("scenario_group"),
         }
         out.append(doc)
 

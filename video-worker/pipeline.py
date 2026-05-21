@@ -1,10 +1,11 @@
 """
-SLIKWORKS Stage 1 — Video -> PEGASUS Pipeline (v2)
-Adds: lane+geometry counting, dual sign detection (RT-DETR + OWLv2 + VLM classify)
+SLIKWORKS Stage 1 — Video -> PEGASUS Pipeline (v3)
+Adds: multi-frame road environment analysis (lanes, geometry, markings, features)
 """
 import os, subprocess, json, re, math, time, shutil, torch
 import torchvision.ops as ops
 from PIL import Image
+from collections import Counter
 from qwen_vl_utils import process_vision_info
 
 try:
@@ -33,26 +34,45 @@ OWL_LABELS = [
     "highway exit sign", "overhead speed limit sign",
 ]
 
+# ── VALIDATION SETS ──
+VALID_MARKINGS = {
+    "lane_divider_dashed_white", "lane_divider_solid_white",
+    "center_line_double_yellow", "center_line_single_yellow",
+    "edge_line_white", "edge_line_yellow",
+    "crosswalk", "stop_line", "yield_line",
+    "arrows_straight", "arrows_turn", "arrows_merge",
+    "hash_markings", "bike_lane", "bus_lane", "gore_area_markings",
+}
+
+VALID_FEATURES = {
+    "guardrail", "concrete_barrier", "building", "tree_line", "sidewalk",
+    "shoulder_paved", "shoulder_gravel", "median_grass", "median_concrete",
+    "lamp_post", "utility_pole", "fence", "wall", "embankment",
+    "noise_barrier", "bus_stop", "curb",
+}
+
+VALID_GEOM_TYPES = {"straight", "merge", "diverge", "curve_left", "curve_right", "intersection", "roundabout"}
+
 # ── PROMPTS ──
 PEGASUS_PROMPT = """You are analysing a {chunk_dur:.1f}-second dashcam video segment ({nframes} frames).
 
 CRITICAL: ALWAYS output at least one scenario.
 
 L1: road_type ("highway"|"urban"|"rural"|"tunnel"|"parking"), road_geometry: null, lane_count: null, speed_limit_kmh or null
-L2: signs: [] (detected separately), markings (type+color), roadside_features
+L2: signs: [] (detected separately), markings: [] (detected separately), roadside_features: [] (detected separately)
 L3: structure_type, entry_position_m: null
 L4: ego_speed_ms: null, ego_start_position_m: 0, npc_count (identifiable only), npc_vehicles
 L5: lighting, precipitation, sun_intensity
 L6: status: "not_available"
 
-Rules: signs=[], road_geometry=null, lane_count=null, ego_speed_ms=null. ISO 26262 style.
+Rules: signs=[], markings=[], roadside_features=[], road_geometry=null, lane_count=null, ego_speed_ms=null. ISO 26262 style.
 
 Output ONLY JSON:
 {{
   "scenarios": [{{
     "id":1, "name":"...", "description":"50-100 words ISO 26262",
     "L1":{{"road_type":"highway","road_geometry":null,"lane_count":null,"speed_limit_kmh":null}},
-    "L2":{{"signs":[],"markings":["dashed white lane divider"],"roadside_features":["guardrail"]}},
+    "L2":{{"signs":[],"markings":[],"roadside_features":[]}},
     "L3":{{"structure_type":"none","entry_position_m":null}},
     "L4":{{"ego_speed_ms":null,"ego_start_position_m":0,"npc_count":1,"npc_vehicles":[{{"type":"car","position":"ahead","behaviour":"traveling"}}]}},
     "L5":{{"lighting":"daylight","precipitation":"dry","sun_intensity":0.8}},
@@ -60,15 +80,46 @@ Output ONLY JSON:
   }}]
 }}"""
 
-LANE_GEOM_PROMPT = """Dashcam image. Analyze:
-1. lane_count: travel lanes same direction. Include regular+turning+exit. Exclude shoulders/oncoming.
-2. road_geometry:
-   type: straight|merge|diverge|curve_left|curve_right|intersection|roundabout
-   EXIT ONLY/gore area/taper = diverge. On-ramp/acceleration lane = merge.
-   subtype: null or lane_drop|on_ramp|road_join|off_ramp|turn_lane_start|road_split
-   side: left|right|both|null
-   visual_cues: []
-JSON only: {{"lane_count":<int>,"road_geometry":{{"type":"...","subtype":null,"side":null,"visual_cues":[]}}}}"""
+ROAD_ENV_PROMPT = """Look at this dashcam image of the road ahead. Analyze four things.
+
+1. LANE COUNT
+Count travel lanes in the SAME DIRECTION as the camera vehicle.
+Rules:
+- COUNT: regular travel lanes, HOV/carpool lanes, exit-only lanes if they run the full visible length
+- DO NOT COUNT: shoulders (paved or gravel), emergency/breakdown lanes, bike lanes, parking lanes, bus-only lanes
+- DO NOT COUNT: oncoming/opposing traffic lanes
+- DO NOT COUNT: turn-only pockets that appear briefly and end at an intersection
+- At merge zones: count lanes AFTER the merge completes (the stable count)
+- At diverge zones: count lanes BEFORE the split begins (the stable count)
+- If lane markings are faded or unclear: count the MINIMUM number of clearly distinguishable lanes
+- Primary evidence: dashed white lines separating lanes, solid white/yellow edge lines, visible lane width
+
+2. ROAD MARKINGS
+List every marking type you can see. Use ONLY these exact strings:
+"lane_divider_dashed_white", "lane_divider_solid_white",
+"center_line_double_yellow", "center_line_single_yellow",
+"edge_line_white", "edge_line_yellow",
+"crosswalk", "stop_line", "yield_line",
+"arrows_straight", "arrows_turn", "arrows_merge",
+"hash_markings", "bike_lane", "bus_lane", "gore_area_markings"
+
+3. ROADSIDE FEATURES
+List features visible alongside the road. Use ONLY these exact strings:
+"guardrail", "concrete_barrier", "building", "tree_line", "sidewalk",
+"shoulder_paved", "shoulder_gravel", "median_grass", "median_concrete",
+"lamp_post", "utility_pole", "fence", "wall", "embankment",
+"noise_barrier", "bus_stop", "curb"
+
+4. ROAD GEOMETRY
+type: "straight" | "merge" | "diverge" | "curve_left" | "curve_right" | "intersection" | "roundabout"
+subtype (null for straight/curves):
+  merge: "lane_drop" | "on_ramp" | "road_join" | "zipper" | "turn_lane_end"
+  diverge: "lane_add" | "off_ramp" | "turn_lane_start" | "road_split" | "passing_lane"
+side: "left" | "right" | "both" | null
+visual_cues: list of what you see (e.g. "gore area", "dashed line ending", "exit only marking")
+
+Reply ONLY with valid JSON:
+{{"lane_count": <int 1-8 or null>, "markings": ["..."], "roadside_features": ["..."], "road_geometry": {{"type": "...", "subtype": null, "side": null, "visual_cues": []}}}}"""
 
 SIGN_CLS_PROMPT = """Cropped dashcam image. Is this a TRAFFIC sign from a road authority?
 NOT: gas station prices, store signs, billboards, vehicle logos, commercial displays.
@@ -106,6 +157,14 @@ def _parse(raw):
                 st=None
     return {"scenarios":scns}
 
+def _parse_json(raw):
+    """Parse a single JSON object from VLM output."""
+    clean = re.sub(r"```(?:json)?\s*|\s*```", "", raw.strip()).strip()
+    for p in [json.loads]+([json5.loads] if json5 else []):
+        try: return p(clean)
+        except: pass
+    return None
+
 def _check_dur(path):
     p=subprocess.run(["ffprobe","-v","quiet","-print_format","json","-show_format",path],capture_output=True,text=True)
     return float(json.loads(p.stdout)["format"]["duration"])
@@ -121,7 +180,7 @@ def _vlm_image(img_path, prompt, mdl, proc):
     ii,vi=process_vision_info(msgs)
     inp=proc(text=[t],images=ii,videos=vi,padding=True,return_tensors="pt").to(mdl.device)
     with torch.inference_mode():
-        oi=mdl.generate(**inp,max_new_tokens=256,do_sample=False,repetition_penalty=1.05)
+        oi=mdl.generate(**inp,max_new_tokens=512,do_sample=False,repetition_penalty=1.05)
     return proc.batch_decode([o[len(i):] for i,o in zip(inp.input_ids,oi)],
                              skip_special_tokens=True,clean_up_tokenization_spaces=False)[0].strip()
 
@@ -175,34 +234,119 @@ def run_chunk(chunk_path, cs, ce, nframes, mdl, proc):
                           skip_special_tokens=True,clean_up_tokenization_spaces=False)[0]
     return _parse(raw), raw
 
-# ── LANE + GEOMETRY ──
-def count_lanes_geometry(video_path, cs, dur, mdl, proc):
-    mid=cs+dur/2; fp=os.path.join("/tmp",f"_lane_{os.getpid()}.jpg")
-    subprocess.run(["ffmpeg","-y","-ss",f"{mid:.2f}","-i",video_path,"-frames:v","1","-q:v","2",fp],
-                   capture_output=True,text=True)
-    if not os.path.exists(fp): return None,None
-    try:
-        img=Image.open(fp); w,h=img.size
-        crop=img.crop((0,0,w,int(h*0.75)))
-        cp=fp.replace(".jpg","_c.jpg"); crop.save(cp,quality=90)
-        raw=_vlm_image(cp,LANE_GEOM_PROMPT,mdl,proc)
-        clean=re.sub(r"```(?:json)?\s*|\s*```","",raw).strip()
-        r=None
-        for p in [json.loads]+([json5.loads] if json5 else []):
-            try: r=p(clean); break
-            except: pass
-        if not r: return None,None
-        lc=r.get("lane_count"); g=r.get("road_geometry")
-        if not(isinstance(lc,int) and 1<=lc<=8): lc=None
-        if isinstance(g,dict):
-            if g.get("type") not in {"straight","merge","diverge","curve_left","curve_right","intersection","roundabout"}: g=None
-        else: g=None
-        return lc,g
-    except: return None,None
-    finally:
-        for p in [fp,fp.replace(".jpg","_c.jpg")]:
-            try: os.remove(p)
-            except: pass
+# ── ROAD ENVIRONMENT ANALYSIS (multi-frame) ──
+def _vlm_road_env_frame(frame_path, mdl, proc):
+    """Run road environment VLM on a single cropped frame."""
+    img = Image.open(frame_path)
+    w, h = img.size
+    crop = img.crop((0, 0, w, int(h * 0.75)))
+    cp = frame_path.replace(".jpg", "_crop.jpg")
+    crop.save(cp, quality=90)
+
+    raw = _vlm_image(cp, ROAD_ENV_PROMPT, mdl, proc)
+    try: os.remove(cp)
+    except: pass
+
+    result = _parse_json(raw)
+    if result is None:
+        return None
+
+    # Validate lane_count
+    lc = result.get("lane_count")
+    if not (isinstance(lc, int) and 1 <= lc <= 8):
+        result["lane_count"] = None
+
+    # Validate markings
+    result["markings"] = [m for m in result.get("markings", [])
+                          if isinstance(m, str) and m in VALID_MARKINGS]
+
+    # Validate roadside features
+    result["roadside_features"] = [f for f in result.get("roadside_features", [])
+                                    if isinstance(f, str) and f in VALID_FEATURES]
+
+    # Validate road geometry
+    geom = result.get("road_geometry")
+    if isinstance(geom, dict):
+        if geom.get("type") not in VALID_GEOM_TYPES:
+            result["road_geometry"] = None
+    else:
+        result["road_geometry"] = None
+
+    return result
+
+
+def _aggregate_road_env(frame_results):
+    """Aggregate multi-frame results into final road environment."""
+    n = len(frame_results)
+    min_votes = max(2, n // 3)
+
+    # Lane count: median
+    lcs = sorted([r["lane_count"] for r in frame_results if r.get("lane_count") is not None])
+    lane_count = lcs[len(lcs) // 2] if lcs else None
+
+    # Markings: keep if seen in >=min_votes frames
+    mfreq = {}
+    for r in frame_results:
+        for m in set(r.get("markings", [])):
+            mfreq[m] = mfreq.get(m, 0) + 1
+    markings = sorted([m for m, c in mfreq.items() if c >= min_votes])
+
+    # Roadside features: keep if seen in >=min_votes frames
+    ffreq = {}
+    for r in frame_results:
+        for f in set(r.get("roadside_features", [])):
+            ffreq[f] = ffreq.get(f, 0) + 1
+    features = sorted([f for f, c in ffreq.items() if c >= min_votes])
+
+    # Road geometry: majority vote on type, pick richest cues
+    geom_types = [r["road_geometry"]["type"] for r in frame_results
+                  if isinstance(r.get("road_geometry"), dict) and r["road_geometry"].get("type")]
+    road_geometry = None
+    if geom_types:
+        winner = Counter(geom_types).most_common(1)[0][0]
+        for r in frame_results:
+            g = r.get("road_geometry")
+            if isinstance(g, dict) and g.get("type") == winner:
+                if road_geometry is None or len(g.get("visual_cues", [])) > len(road_geometry.get("visual_cues", [])):
+                    road_geometry = g
+
+    return lane_count, road_geometry, markings, features
+
+
+def analyze_road_environment(video_path, chunk_start, chunk_dur, mdl, proc):
+    """Sample 5 frames across chunk, run VLM on each, aggregate results."""
+    pid = os.getpid()
+    tmpdir = os.path.join("/tmp", f"_road_env_{pid}_{int(chunk_start)}")
+    os.makedirs(tmpdir, exist_ok=True)
+
+    positions = [chunk_start + chunk_dur * f for f in [0.1, 0.3, 0.5, 0.7, 0.9]]
+    frame_results = []
+
+    for fi, t in enumerate(positions):
+        fp = os.path.join(tmpdir, f"f{fi}.jpg")
+        subprocess.run(["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", video_path,
+                        "-frames:v", "1", "-q:v", "2", fp], capture_output=True, text=True)
+        if not os.path.exists(fp):
+            continue
+        try:
+            result = _vlm_road_env_frame(fp, mdl, proc)
+            if result:
+                frame_results.append(result)
+                lc = result.get("lane_count", "?")
+                nm = len(result.get("markings", []))
+                nf = len(result.get("roadside_features", []))
+                gt = result.get("road_geometry")
+                gt_str = gt.get("type", "?") if isinstance(gt, dict) else "?"
+                print(f"      frame {fi}: lanes={lc} markings={nm} features={nf} geom={gt_str}")
+        except Exception as e:
+            print(f"      frame {fi} error: {e}")
+
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if not frame_results:
+        return None, None, [], []
+
+    return _aggregate_road_env(frame_results)
 
 # ── SIGN DETECTION ──
 def detect_signs(original_video, cs, cd, ci, signs_dir, mdl, proc, detectors):
@@ -299,11 +443,7 @@ def detect_signs(original_video, cs, cd, ci, signs_dir, mdl, proc, detectors):
         cr=img.crop((max(0,int(x1-px)),max(0,int(y1-py)),min(w,int(x2+px)),min(h,int(y2+py))))
         cp=os.path.join("/tmp",f"_cls_{os.getpid()}.jpg"); cr.save(cp,quality=90)
         raw=_vlm_image(cp,SIGN_CLS_PROMPT,mdl,proc)
-        clean=re.sub(r"```(?:json)?\s*|\s*```","",raw).strip()
-        r=None
-        for p in [json.loads]+([json5.loads] if json5 else []):
-            try: r=p(clean); break
-            except: pass
+        r=_parse_json(raw)
         try: os.remove(cp)
         except: pass
         if not r or not r.get("relevant"): continue
@@ -332,6 +472,36 @@ def dedup_scenarios(scenarios, th=0.85):
         if not p or not c: kept.append(s); continue
         if len(p&c)/max(len(p|c),1)<th: kept.append(s)
     return kept
+
+# --- SCENARIO GROUPING ---
+def group_scenarios(scenarios):
+    """Assign scenario_group to consecutive scenarios with matching signature."""
+    if not scenarios: 
+        return scenarios
+    
+    
+    def _sig(s):
+        l1 = s.get("L1", {})
+        l5 = s.get("L5", {})
+        g = l1.get("road_geometry")
+        gt = g.get("type", "?") if isinstance(g, dict) else "?"
+        return (l1.get("road_type", "?"), gt, l5.get("lighting", "?"), l5.get("precipitation", "?"))
+    
+    current_sig = _sig(scenarios[0])
+    current_group = scenarios[0].get("name") or "Unnamed Scenario"
+    scenarios[0]["scenario_group"] = current_group
+    
+    for i in range(1, len(scenarios)):
+        sig = _sig(scenarios[i])
+        if sig == current_sig:
+            scenarios[i]["scenario_group"] = current_group
+        else:
+            current_sig = sig
+            current_group = scenarios[i].get("name") or "Unnamed Scenario"
+            scenarios[i]["scenario_group"] = current_group
+
+    return scenarios
+
 
 # ── MAIN PIPELINE ──
 def process_video(video_path, work_dir, model, processor, detectors=None):
@@ -371,14 +541,27 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
         cscn = parsed.get("scenarios",[]) or []
         print(f"  {len(cscn)} scenarios ({time.time()-t0:.0f}s)")
 
-        # B: Lane + geometry
+        # B: Road environment (lanes, geometry, markings, features) — 5-frame analysis
         t1=time.time()
-        lc,geom = count_lanes_geometry(proc_video, cs, cd, model, processor)
-        if lc:
-            for s in cscn: s.setdefault("L1",{})["lane_count"]=lc
+        lc, geom, env_markings, env_features = analyze_road_environment(
+            proc_video, cs, cd, model, processor)
+        dt1 = time.time()-t1
+
+        for s in cscn:
+            if lc is not None:
+                s.setdefault("L1",{})["lane_count"] = lc
+            if geom:
+                s.setdefault("L1",{})["road_geometry"] = geom
+            if env_markings:
+                s.setdefault("L2",{})["markings"] = env_markings
+            if env_features:
+                s.setdefault("L2",{})["roadside_features"] = env_features
+
+        gt_str = "?"
         if geom:
-            for s in cscn: s.setdefault("L1",{})["road_geometry"]=geom
-        print(f"  lanes={lc} geom={geom.get('type') if geom else None} ({time.time()-t1:.1f}s)")
+            gt = geom.get("type","?"); gs = geom.get("subtype",""); gsd = geom.get("side","")
+            gt_str = gt + (f"/{gs}" if gs else "") + (f" ({gsd})" if gsd else "")
+        print(f"  lanes={lc} geom={gt_str} markings={env_markings} features={env_features} ({dt1:.1f}s)")
 
         # C: Signs
         t2=time.time()
@@ -401,6 +584,7 @@ def process_video(video_path, work_dir, model, processor, detectors=None):
 
     # Post-process
     all_scn = dedup_scenarios(all_scn)
+    all_scn = group_scenarios(all_scn)
     all_scn.sort(key=lambda s:(s["start_time_sec"],s["end_time_sec"]))
     for i,s in enumerate(all_scn,1): s["id"]=i
     for s in all_scn:
