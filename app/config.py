@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     
     # RunPod
     RUNPOD_API_KEY: str
-    RUNPOD_ENDPOINT_ID: str = "r3te8715ubl2r4"
+    RUNPOD_ENDPOINT_ID: str 
     
 
     # Cloudflare R2
