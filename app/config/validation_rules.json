@@ -1,0 +1,92 @@
+{
+  "road_file_allowlist": [
+    "tunnels.xodr",
+    "fabriksgatan.xodr",
+    "fabriksgatan_traffic_lights.xodr",
+    "jolengatan.xodr",
+    "soderleden.xodr",
+    "e6mini.xodr",
+    "e6mini-lht.xodr",
+    "two_plus_one.xodr",
+    "straight_500m.xodr",
+    "straight_500m_roadmarks.xodr",
+    "straight_500m_signs.xodr",
+    "curve_r100.xodr",
+    "curves.xodr",
+    "curves_elevation.xodr",
+    "crest-curve.xodr",
+    "striaghtAndCurves.xodr",
+    "multi_intersections.xodr",
+    "velodrome.xodr"
+  ],
+  "road_type_to_file": {
+    "tunnel": "tunnels.xodr",
+    "highway": "e6mini.xodr",
+    "urban": "fabriksgatan.xodr",
+    "rural": "two_plus_one.xodr",
+    "straight": "straight_500m.xodr",
+    "curve": "curves.xodr",
+    "intersection": "multi_intersections.xodr"
+  },
+  "rules": {
+    "speed_odd": {
+      "enabled": true,
+      "auto_fixable": false,
+      "max_speeds_kmh": {
+        "urban": 80,
+        "highway": 130,
+        "rural": 100,
+        "tunnel": 80
+      }
+    },
+    "spawn_no_collision": {
+      "enabled": true,
+      "auto_fixable": true,
+      "min_gap_m": 5.0
+    },
+    "road_length": {
+      "enabled": true,
+      "auto_fixable": true,
+      "min_road_length_m": 400
+    },
+    "weather_range": {
+      "enabled": true,
+      "auto_fixable": true,
+      "sun_intensity_min": 0.0,
+      "sun_intensity_max": 1.0,
+      "precipitation_values": ["dry", "light_rain", "heavy_rain", "snow", "fog"]
+    },
+    "lane_valid": {
+      "enabled": true,
+      "auto_fixable": false
+    },
+    "road_file_matches_type": {
+      "enabled": true,
+      "auto_fixable": true
+    },
+    "category_speed_consistency": {
+      "enabled": true,
+      "auto_fixable": false,
+      "max_pedestrian_speed_ms": 3.0,
+      "max_bicycle_speed_ms": 12.0
+    },
+    "road_file_exists": {
+      "enabled": true,
+      "auto_fixable": false
+    },
+    "schema_valid": {
+      "enabled": true,
+      "auto_fixable": false
+    },
+    "ttc_minimum": {
+      "enabled": true,
+      "auto_fixable": true,
+      "min_ttc_s": 2.0
+    },
+    "entity_count": {
+      "enabled": true,
+      "auto_fixable": false,
+      "min_entities": 1
+    }
+  }
+}

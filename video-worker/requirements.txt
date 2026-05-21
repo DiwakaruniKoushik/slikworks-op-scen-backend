@@ -1,0 +1,21 @@
+# SLIKWORKS Stage 1 — Python Dependencies
+# For RunPod serverless worker with Qwen3-VL-8B
+
+# PyTorch with CUDA 12.4 support
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.5.1
+torchvision
+
+# Qwen3-VL model + processor
+transformers>=4.49.0
+accelerate
+qwen-vl-utils[decord]
+
+# JSON parsing (handles truncated model output)
+json5
+
+# RunPod serverless SDK
+runpod
+
+# Cloudflare R2 (S3-compatible)
+boto3
