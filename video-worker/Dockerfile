@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 # Copy trained RT-DETR sign detector (~172MB)
 COPY sign_detector_final/ /models/sign_detector/
+RUN test $(stat -c%s /models/sign_detector/model.safetensors) -gt 1000000 \
+    || (echo "ERROR: LFS pointer copied instead of weights — run 'git lfs pull' first" && exit 1)
 
 # Application code
 COPY handler.py .
