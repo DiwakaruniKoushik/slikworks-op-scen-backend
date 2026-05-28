@@ -51,7 +51,8 @@ Valid PEGASUS fields:
 - L4.ego_speed_ms, L4.ego_init_pos_m, L4.npc_count
 - L4.npc1_speed_ms, L4.npc1_init_pos_m, L4.npc1_category, L4.npc1_lane_offset
 - L5.lighting, L5.sun_intensity, L5.precipitation
-- meta.scenario_id, meta.description, meta.odd_level"""
+- meta.scenario_id, meta.description, meta.odd_level
+- meta.exposure, meta.exposure_rationale"""
 
 TEMPLATE_CLASSIFICATION_SYSTEM = """You are an AV/ADAS scenario classification expert.
 Given a scenario description, classify it to the most appropriate template from the catalog.

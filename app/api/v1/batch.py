@@ -294,8 +294,16 @@ async def upload_excel(
             "created_at": now,
             "updated_at": now,
         }
-        scenarios_to_insert.append(scenario_doc)
+        
 
+        # Extract exposure if present in the Excel
+        exposure_val = _extract_field(row, column_mapping, "meta.exposure")
+        exposure_rat = _extract_field(row, column_mapping, "meta.exposure_rationale")
+        if exposure_val and str(exposure_val).strip():
+            scenario_doc["exposure"] = str(exposure_val).strip().upper()
+        if exposure_rat and str(exposure_rat).strip():
+            scenario_doc["exposure_rationale"] = str(exposure_rat).strip()
+        scenarios_to_insert.append(scenario_doc)
     ready_count = sum(1 for s in scenarios_to_insert if s["status"] == "ready")
     review_count = sum(1 for s in scenarios_to_insert if s["status"] == "needs_review")
     error_count = sum(1 for s in scenarios_to_insert if s["status"] == "error")
@@ -432,6 +440,10 @@ async def update_scenario(
 
     NPC_FIELD_RE = re.compile(r"^npc(\d+)_(.+)$")
 
+    if "exposure" in body.gaps:
+        update_ops["exposure"] = body.gaps.pop("exposure")
+    if "exposure_rationale" in body.gaps:
+        update_ops["exposure_rationale"] = body.gaps.pop("exposure_rationale")
     for field_key, value in body.gaps.items():
         value = canonicalize_field_value(field_key, value)
         parts = field_key.split(".")
@@ -1129,6 +1141,124 @@ async def get_scenario_detail(
         raise HTTPException(status_code=404, detail="Scenario not found")
     return scenario
 
+# ============================================================================
+# EXPORT FOR HARA — returns scenarios in a HARA-ready shape
+# ============================================================================
+
+class ExportForHaraResponse(BaseModel):
+    batch_id: str
+    source: str  # "excel" | "video"
+    scenarios: List[Dict[str, Any]]
+    total: int
+
+
+@router.get("/batches/{batch_id}/export-for-hara")
+async def export_for_hara(
+    batch_id: str,
+    user: dict = Depends(verify_supabase_token),
+    _access: str = Depends(require_batch_access),
+):
+    """Export scenarios in a HARA-ready format.
+
+    For Excel batches: one export item per scenario with SVG image URL.
+    For Video batches: groups scenarios by scenario_group (parent),
+    collects all children's chunk keys into chunk_video_keys array.
+    """
+    db = await get_database()
+    batch = await db.scenario_batches.find_one({"batch_id": batch_id})
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    scenarios = await db.test_scenarios.find(
+        {"batch_id": batch_id},
+        {"_id": 0},
+    ).sort("source_row", 1).to_list(length=1000)
+
+    source = batch.get("source", "excel")
+    exported = []
+
+    if source == "video":
+        # ── Group by scenario_group (parent) ──
+        from collections import defaultdict
+        groups: dict[str, list] = defaultdict(list)
+        for sc in scenarios:
+            group_key = sc.get("scenario_group") or sc.get("description") or sc.get("scenario_id")
+            groups[group_key].append(sc)
+
+        for group_name, children in groups.items():
+            first = children[0]
+            # Collect all chunk keys from children
+            chunk_keys = [
+                c.get("evidence_chunk_key")
+                for c in children
+                if c.get("evidence_chunk_key")
+            ]
+            # Use first child's exposure if set, otherwise None
+            exposure = first.get("exposure")
+            exposure_rationale = first.get("exposure_rationale", "")
+
+            item = {
+                "scenario_id": first["scenario_id"],
+                "description": group_name,
+                "type": (first.get("layers", {}).get("L1", {}).get("road_type") or "unknown"),
+                "exposure": exposure,
+                "exposure_rationale": exposure_rationale,
+                "source_batch_id": batch_id,
+                "source_type": "video",
+                "chunk_video_key": chunk_keys[0] if len(chunk_keys) == 1 else None,
+                "chunk_video_keys": chunk_keys if chunk_keys else None,
+                "child_count": len(children),
+                "image": None,
+            }
+            exported.append(item)
+    else:
+        # ── Excel: one item per scenario ──
+        for sc in scenarios:
+            if sc.get("status") != "complete":
+                continue
+            item = {
+                "scenario_id": sc["scenario_id"],
+                "description": sc.get("description", ""),
+                "type": (sc.get("layers", {}).get("L1", {}).get("road_type") or "unknown"),
+                "exposure": sc.get("exposure"),
+                "exposure_rationale": sc.get("exposure_rationale", ""),
+                "source_batch_id": batch_id,
+                "source_type": "excel",
+                "image": f"/batches/{batch_id}/scenarios/{sc['scenario_id']}/image.svg",
+                "chunk_video_key": None,
+                "chunk_video_keys": None,
+                "child_count": 1,
+            }
+            exported.append(item)
+
+    return {
+        "batch_id": batch_id,
+        "source": source,
+        "scenarios": exported,
+        "total": len(exported),
+    }
+# ============================================================================
+# PRESIGN — on-the-fly presigned URL for R2 objects (used by HARA to play
+# video chunks that were imported from an OS video batch)
+# ============================================================================
+
+@router.get("/media/presign")
+async def presign_media(
+    key: str = Query(..., description="R2 object key"),
+    user: dict = Depends(verify_supabase_token),
+):
+    """Return a fresh presigned URL for an R2 object.
+    
+    HARA stores the permanent R2 key; when it needs to render the video,
+    the frontend calls this endpoint to get a short-lived playback URL.
+    """
+    from app.services.video_service import get_presigned_url
+    try:
+        url = get_presigned_url(key, expires_in=3600)  # 1 hour
+        return {"url": url, "expires_in": 3600}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate presigned URL: {e}")
+
 
 class FillFromDescriptionRequest(BaseModel):
     """Optionally override the stored description for this single call.
@@ -1763,68 +1893,68 @@ class AttachHaraRequest(BaseModel):
     os_name: Optional[str] = None
 
 
-@router.post("/batches/{batch_id}/scenarios/{scenario_id}/linked-hara")
-async def attach_to_hara(
-    batch_id: str,
-    scenario_id: str,
-    body: AttachHaraRequest,
-    user: dict = Depends(verify_supabase_token),
-    _access: str = Depends(require_scenario_access),
-):
-    """Record that this scenario has been attached to a HARA operating
-    scenario. Does NOT perform the HARA-side write — the frontend PATCHes
-    hara_operating_scenarios.image directly. This endpoint only maintains
-    scenario-side bookkeeping (for the UI's attached-state badge)."""
-    db = await get_database()
-    now = datetime.now(timezone.utc)
-    entry = {
-        "hara_id": body.hara_id,
-        "hara_name": body.hara_name,
-        "os_id": body.os_id,
-        "os_name": body.os_name,
-        "linked_at": now.isoformat(),
-        "linked_by": user.get("email") or "unknown",
-    }
-    # Upsert: if an entry for this (hara_id, os_id) already exists, replace it
-    await db.test_scenarios.update_one(
-        {"batch_id": batch_id, "scenario_id": scenario_id},
-        {"$pull": {"linked_hara": {"hara_id": body.hara_id, "os_id": body.os_id}}},
-    )
-    await db.test_scenarios.update_one(
-        {"batch_id": batch_id, "scenario_id": scenario_id},
-        {
-            "$push": {"linked_hara": entry},
-            "$set": {"updated_at": now},
-        },
-    )
-    updated = await db.test_scenarios.find_one(
-        {"batch_id": batch_id, "scenario_id": scenario_id}, {"linked_hara": 1, "_id": 0}
-    )
-    return {"scenario_id": scenario_id, "linked_hara": updated.get("linked_hara") or [entry]}
+# @router.post("/batches/{batch_id}/scenarios/{scenario_id}/linked-hara")
+# async def attach_to_hara(
+#     batch_id: str,
+#     scenario_id: str,
+#     body: AttachHaraRequest,
+#     user: dict = Depends(verify_supabase_token),
+#     _access: str = Depends(require_scenario_access),
+# ):
+#     """Record that this scenario has been attached to a HARA operating
+#     scenario. Does NOT perform the HARA-side write — the frontend PATCHes
+#     hara_operating_scenarios.image directly. This endpoint only maintains
+#     scenario-side bookkeeping (for the UI's attached-state badge)."""
+#     db = await get_database()
+#     now = datetime.now(timezone.utc)
+#     entry = {
+#         "hara_id": body.hara_id,
+#         "hara_name": body.hara_name,
+#         "os_id": body.os_id,
+#         "os_name": body.os_name,
+#         "linked_at": now.isoformat(),
+#         "linked_by": user.get("email") or "unknown",
+#     }
+#     # Upsert: if an entry for this (hara_id, os_id) already exists, replace it
+#     await db.test_scenarios.update_one(
+#         {"batch_id": batch_id, "scenario_id": scenario_id},
+#         {"$pull": {"linked_hara": {"hara_id": body.hara_id, "os_id": body.os_id}}},
+#     )
+#     await db.test_scenarios.update_one(
+#         {"batch_id": batch_id, "scenario_id": scenario_id},
+#         {
+#             "$push": {"linked_hara": entry},
+#             "$set": {"updated_at": now},
+#         },
+#     )
+#     updated = await db.test_scenarios.find_one(
+#         {"batch_id": batch_id, "scenario_id": scenario_id}, {"linked_hara": 1, "_id": 0}
+#     )
+#     return {"scenario_id": scenario_id, "linked_hara": updated.get("linked_hara") or [entry]}
 
 
-@router.delete("/batches/{batch_id}/scenarios/{scenario_id}/linked-hara")
-async def detach_from_hara(
-    batch_id: str,
-    scenario_id: str,
-    hara_id: str = Query(...),
-    os_id: str = Query(...),
-    user: dict = Depends(verify_supabase_token),
-    _access: str = Depends(require_scenario_access),
-):
-    """Remove a single (hara_id, os_id) attachment record from the scenario."""
-    db = await get_database()
-    await db.test_scenarios.update_one(
-        {"batch_id": batch_id, "scenario_id": scenario_id},
-        {
-            "$pull": {"linked_hara": {"hara_id": hara_id, "os_id": os_id}},
-            "$set": {"updated_at": datetime.now(timezone.utc)},
-        },
-    )
-    updated = await db.test_scenarios.find_one(
-        {"batch_id": batch_id, "scenario_id": scenario_id}, {"linked_hara": 1, "_id": 0}
-    )
-    return {"scenario_id": scenario_id, "linked_hara": updated.get("linked_hara") or []}
+# @router.delete("/batches/{batch_id}/scenarios/{scenario_id}/linked-hara")
+# async def detach_from_hara(
+#     batch_id: str,
+#     scenario_id: str,
+#     hara_id: str = Query(...),
+#     os_id: str = Query(...),
+#     user: dict = Depends(verify_supabase_token),
+#     _access: str = Depends(require_scenario_access),
+# ):
+#     """Remove a single (hara_id, os_id) attachment record from the scenario."""
+#     db = await get_database()
+#     await db.test_scenarios.update_one(
+#         {"batch_id": batch_id, "scenario_id": scenario_id},
+#         {
+#             "$pull": {"linked_hara": {"hara_id": hara_id, "os_id": os_id}},
+#             "$set": {"updated_at": datetime.now(timezone.utc)},
+#         },
+#     )
+#     updated = await db.test_scenarios.find_one(
+#         {"batch_id": batch_id, "scenario_id": scenario_id}, {"linked_hara": 1, "_id": 0}
+#     )
+#     return {"scenario_id": scenario_id, "linked_hara": updated.get("linked_hara") or []}
 
 
 @router.get("/batches/{batch_id}/scenarios/{scenario_id}/image.svg")

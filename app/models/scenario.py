@@ -132,6 +132,8 @@ class TestScenarioBase(BaseModel):
     status: str = "pending"  # "pending", "ready", "needs_review", "error", "generating", "complete", "failed"
     gaps: Dict[str, GapSuggestion] = {}
     error_message: Optional[str] = None
+    exposure: Optional[str] = None
+    exposure_rationale: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     chunk_index: Optional[int] = None
